@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.2](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.4.1...v0.4.2) (2026-12-22)
+
+
+### Performance Improvements
+
+* keep the rotated and denoised photo between previews ([#79](https://github.com/JoMe92/arciva-chroma-lab/issues/79)) ([a2be862](https://github.com/JoMe92/arciva-chroma-lab/commit/a2be862e6d1f7e420b208f97db21016e05005500))
+
 ## [0.4.1](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.4.0...v0.4.1) (2026-12-22)
 
 
