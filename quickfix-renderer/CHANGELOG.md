@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.3.0...v0.3.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **deps:** patch security advisories and fix worker options ([#73](https://github.com/JoMe92/arciva-chroma-lab/issues/73)) ([1e00844](https://github.com/JoMe92/arciva-chroma-lab/commit/1e0084454a311e238c6bed7ccf37b9c7e0268949))
+
 ## [0.3.0](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.2.1...v0.3.0) (2026-01-13)
 
 
