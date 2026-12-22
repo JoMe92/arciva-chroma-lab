@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.4.0...v0.4.1) (2026-12-22)
+
+
+### Performance Improvements
+
+* render effects up to seven times faster ([#77](https://github.com/JoMe92/arciva-chroma-lab/issues/77)) ([5211c13](https://github.com/JoMe92/arciva-chroma-lab/commit/5211c133a7ad78ccf893e0876416d6ad4e12efa6))
+
 ## [0.4.0](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.3.1...v0.4.0) (2026-12-22)
 
 
