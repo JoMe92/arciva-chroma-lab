@@ -1000,7 +1000,8 @@ fn apply_grain_noise(
 /// Edge-preserving luminance smoothing and Gaussian chroma smoothing over a 5x5 window.
 ///
 /// The colour conversion runs once per pixel instead of once per neighbour, the range weight
-/// is an approximation without a call to `exp`, and the chroma Gaussian is split into a horizontal and a vertical pass.
+/// is an approximation without a call to `exp` and is used for both pixels of a pair, and the
+/// chroma Gaussian is split into a horizontal and a vertical pass.
 pub(crate) fn apply_denoise_in_place(img: &mut RgbaImage, settings: &DenoiseSettings) {
     const RADIUS: usize = 2;
     const SIZE: usize = 2 * RADIUS + 1;
@@ -1046,38 +1047,65 @@ pub(crate) fn apply_denoise_in_place(img: &mut RgbaImage, settings: &DenoiseSett
 
     let sigma_r = 0.4 * settings.luminance.max(0.001) * 255.0;
     let falloff = 1.0 / (2.0 * sigma_r * sigma_r);
-    let mut sums = vec![0.0f32; width];
-    let mut totals = vec![0.0f32; width];
+    // Sums and weights of the current row and the two below it. The centre pixel always
+    // has weight 1, and every pair of neighbours is calculated once for both pixels.
+    let mut open_rows = [0, 1, 2].map(|_| (vec![0.0f32; stride], vec![0.0f32; stride]));
+    let mut weights = vec![0.0f32; stride];
+    let smooth_row =
+        |row: usize, open_rows: &mut [(Vec<f32>, Vec<f32>); 3], weights: &mut [f32]| {
+            let [current, below @ ..] = open_rows;
+            let line = &luma[row * stride..][..stride];
+            for (sum, value) in current.0.iter_mut().zip(line) {
+                *sum += value;
+            }
+            for total in current.1.iter_mut() {
+                *total += 1.0;
+            }
+            for dx in 1..=RADIUS {
+                let spatial_weight = spatial[RADIUS] * spatial[RADIUS + dx];
+                let (left, right) = (&line[..stride - dx], &line[dx..]);
+                pair_weights(weights, left, right, spatial_weight, falloff);
+                add_weighted(current, 0, right, weights);
+                add_weighted(current, dx, left, weights);
+            }
+            for (dy, other) in below.iter_mut().enumerate() {
+                let dy = dy + 1;
+                if row + dy >= rows {
+                    break;
+                }
+                let other_line = &luma[(row + dy) * stride..][..stride];
+                for (i, weight_x) in spatial.iter().enumerate() {
+                    // Columns that are inside the plane for both pixels of the pair.
+                    let (from, to) = (RADIUS.saturating_sub(i), i.saturating_sub(RADIUS));
+                    let length = stride - from.max(to);
+                    let (a, b) = (&line[from..][..length], &other_line[to..][..length]);
+                    pair_weights(weights, a, b, spatial[RADIUS + dy] * weight_x, falloff);
+                    add_weighted(current, from, b, weights);
+                    add_weighted(other, to, a, weights);
+                }
+            }
+        };
+    let next_row = |open_rows: &mut [(Vec<f32>, Vec<f32>); 3]| {
+        open_rows.rotate_left(1);
+        open_rows[2].0.fill(0.0);
+        open_rows[2].1.fill(0.0);
+    };
+    if smooth_luminance {
+        for row in 0..RADIUS {
+            smooth_row(row, &mut open_rows, &mut weights);
+            next_row(&mut open_rows);
+        }
+    }
+
     let buffer: &mut [u8] = img;
     for (y, out_row) in buffer.chunks_exact_mut(width * 4).enumerate() {
         let start = (y + RADIUS) * stride + RADIUS;
         let centers = &luma[start..][..width];
         if smooth_luminance {
-            // One neighbour of a whole row at a time, which suits SIMD.
-            // The centre pixel always has weight 1.
-            sums.copy_from_slice(centers);
-            totals.fill(1.0);
-            for (j, weight_y) in spatial.iter().enumerate() {
-                for (i, weight_x) in spatial.iter().enumerate() {
-                    if i == RADIUS && j == RADIUS {
-                        continue;
-                    }
-                    let neighbours = &luma[(y + j) * stride + i..][..width];
-                    let spatial_weight = weight_y * weight_x;
-                    for (((sum, total), value), center) in sums
-                        .iter_mut()
-                        .zip(&mut totals)
-                        .zip(neighbours)
-                        .zip(centers)
-                    {
-                        let diff = value - center;
-                        let weight = spatial_weight * exp_minus(diff * diff * falloff);
-                        *sum += value * weight;
-                        *total += weight;
-                    }
-                }
-            }
+            smooth_row(y + RADIUS, &mut open_rows, &mut weights);
         }
+        let sums = &open_rows[0].0[RADIUS..][..width];
+        let totals = &open_rows[0].1[RADIUS..][..width];
 
         let us = &chroma_u[start..][..width];
         let vs = &chroma_v[start..][..width];
@@ -1092,6 +1120,28 @@ pub(crate) fn apply_denoise_in_place(img: &mut RgbaImage, settings: &DenoiseSett
             px[1] = clamp_u8(rgb[1]);
             px[2] = clamp_u8(rgb[2]);
         }
+        if smooth_luminance {
+            next_row(&mut open_rows);
+        }
+    }
+}
+
+/// The weights of neighbouring pixels: `spatial * exp(-(a - b)^2 * falloff)`.
+#[inline(always)]
+fn pair_weights(weights: &mut [f32], a: &[f32], b: &[f32], spatial: f32, falloff: f32) {
+    for ((weight, a), b) in weights.iter_mut().zip(a).zip(b) {
+        let diff = a - b;
+        *weight = spatial * exp_minus(diff * diff * falloff);
+    }
+}
+
+/// Adds weighted values to the sums and weights of a row, starting at a column.
+#[inline(always)]
+fn add_weighted(row: &mut (Vec<f32>, Vec<f32>), from: usize, values: &[f32], weights: &[f32]) {
+    let targets = row.0[from..].iter_mut().zip(&mut row.1[from..]);
+    for (((sum, total), value), weight) in targets.zip(values).zip(weights) {
+        *sum += value * weight;
+        *total += weight;
     }
 }
 
