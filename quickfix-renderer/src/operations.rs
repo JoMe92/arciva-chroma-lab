@@ -35,8 +35,13 @@ fn clamp(v: f32, min_val: f32, max_val: f32) -> f32 {
 
 #[inline(always)]
 fn clamp_u8(v: f32) -> u8 {
-    // The conversion saturates at 0 and 255.
-    v as u8
+    if cfg!(target_arch = "wasm32") {
+        // Same result as below, but the direct conversion has no SIMD form in WASM.
+        clamp(v, 0.0, 255.0) as i32 as u8
+    } else {
+        // The conversion saturates at 0 and 255.
+        v as u8
+    }
 }
 
 use crate::api_types::Lut3DSettings;
@@ -1141,6 +1146,61 @@ fn yuv_to_rgb(yuv: [f32; 3]) -> [f32; 3] {
     [r, g, b]
 }
 
+/// The part after the decimal point, with the sign of the value.
+#[inline(always)]
+fn fraction(value: f32) -> f32 {
+    value - value as i32 as f32
+}
+
+/// Number of pixels that [`map_blocks`] handles at once.
+const BLOCK: usize = 8;
+
+/// Changes the colours of an image in blocks of neighbouring pixels.
+///
+/// The closure gets the column and row of the first pixel and one array per channel with
+/// values from 0 to 1. Loops over these arrays without branches become SIMD code. At the
+/// end of a row the block is only partly used.
+#[inline(always)]
+fn map_blocks(img: &mut RgbaImage, mut map: impl FnMut(usize, usize, &mut [[f32; BLOCK]; 3])) {
+    let stride = img.width() as usize * 4;
+    if stride == 0 {
+        return;
+    }
+    let buffer: &mut [u8] = img;
+    for (y, row) in buffer.chunks_exact_mut(stride).enumerate() {
+        for (index, pixels) in row.chunks_mut(BLOCK * 4).enumerate() {
+            // Whole pixels as numbers: shifts suit SIMD, picking single bytes does not.
+            let mut block = [0u8; BLOCK * 4];
+            block[..pixels.len()].copy_from_slice(pixels);
+            let mut packed = [0u32; BLOCK];
+            for (value, bytes) in packed.iter_mut().zip(block.chunks_exact(4)) {
+                *value = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            }
+            let mut colors = [[0.0f32; BLOCK]; 3];
+            for (c, channel) in colors.iter_mut().enumerate() {
+                for (value, packed) in channel.iter_mut().zip(&packed) {
+                    *value = ((packed >> (8 * c)) & 255) as i32 as f32 / 255.0;
+                }
+            }
+            map(index * BLOCK, y, &mut colors);
+            for value in &mut packed {
+                *value &= 0xff00_0000;
+            }
+            for (c, channel) in colors.iter().enumerate() {
+                for (value, packed) in channel.iter().zip(&mut packed) {
+                    let level = clamp(value * 255.0, 0.0, 255.0) as i32 as u32;
+                    *packed |= level << (8 * c);
+                }
+            }
+            for (value, bytes) in packed.iter().zip(block.chunks_exact_mut(4)) {
+                bytes.copy_from_slice(&value.to_le_bytes());
+            }
+            pixels.copy_from_slice(&block[..pixels.len()]);
+        }
+    }
+}
+
+#[inline(always)]
 fn rgb_to_hsl(rgb: [f32; 3]) -> [f32; 3] {
     let r = rgb[0];
     let g = rgb[1];
@@ -1150,53 +1210,48 @@ fn rgb_to_hsl(rgb: [f32; 3]) -> [f32; 3] {
     let min = fmin(fmin(r, g), b);
     let delta = max - min;
 
-    let mut h = 0.0;
-    if delta > 0.0 {
-        if max == r {
-            h = (g - b) / delta % 6.0;
-        } else if max == g {
-            h = (b - r) / delta + 2.0;
-        } else {
-            h = (r - g) / delta + 4.0;
-        }
-        h /= 6.0;
-        if h < 0.0 {
-            h += 1.0;
-        }
-    }
+    // Every case is calculated and one is chosen, so that loops can use SIMD.
+    let sector = (r - g) / delta + 4.0;
+    let sector = if max == g {
+        (b - r) / delta + 2.0
+    } else {
+        sector
+    };
+    let sector = if max == r { (g - b) / delta } else { sector };
+    let h = sector / 6.0;
+    let h = if h < 0.0 { h + 1.0 } else { h };
+    let h = if delta > 0.0 { h } else { 0.0 };
 
     let l = (max + min) / 2.0;
-    let s = if delta == 0.0 {
-        0.0
-    } else {
-        delta / (1.0 - (2.0 * l - 1.0).abs())
-    };
+    let s = delta / (1.0 - (2.0 * l - 1.0).abs());
+    let s = if delta == 0.0 { 0.0 } else { s };
 
     [h, s, l]
 }
 
+#[inline(always)]
 fn hsl_to_rgb(hsl: [f32; 3]) -> [f32; 3] {
     let h = hsl[0];
     let s = hsl[1];
     let l = hsl[2];
 
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-    let x = c * (1.0 - ((h * 6.0) % 2.0 - 1.0).abs());
+    let x = c * (1.0 - (2.0 * fraction(h * 3.0) - 1.0).abs());
     let m = l - c / 2.0;
 
-    let (r, g, b) = if h < 1.0 / 6.0 {
-        (c, x, 0.0)
-    } else if h < 2.0 / 6.0 {
-        (x, c, 0.0)
-    } else if h < 3.0 / 6.0 {
-        (0.0, c, x)
-    } else if h < 4.0 / 6.0 {
-        (0.0, x, c)
-    } else if h < 5.0 / 6.0 {
-        (x, 0.0, c)
-    } else {
-        (c, 0.0, x)
+    // The brightest and the middle channel for each sixth of the colour wheel.
+    let pick = |full: bool, middle: bool| {
+        let value = if middle { x } else { 0.0 };
+        if full {
+            c
+        } else {
+            value
+        }
     };
+    let [s1, s2, s3, s4, s5] = [1.0f32, 2.0, 3.0, 4.0, 5.0].map(|sixth| h < sixth / 6.0);
+    let r = pick(s1 | !s5, s2 | !s4);
+    let g = pick(!s1 & s3, s1 | (!s3 & s4));
+    let b = pick(!s3 & s5, (!s2 & s3) | !s5);
 
     [r + m, g + m, b + m]
 }
@@ -1225,55 +1280,49 @@ pub(crate) fn apply_hsl_in_place(img: &mut RgbaImage, settings: &HslSettings) {
         (300.0 / 360.0, &settings.magenta),
     ];
 
-    for pixel in img.pixels_mut() {
-        let r_in = pixel[0] as f32 / 255.0;
-        let g_in = pixel[1] as f32 / 255.0;
-        let b_in = pixel[2] as f32 / 255.0;
-        let a = pixel[3];
+    // Ranges without a setting do not change anything.
+    let ranges: Vec<_> = ranges
+        .into_iter()
+        .filter(|(_, s)| s.hue != 0.0 || s.saturation != 0.0 || s.luminance != 0.0)
+        .collect();
 
-        let mut hsl = rgb_to_hsl([r_in, g_in, b_in]);
-        let h = hsl[0];
+    map_blocks(img, |_, _, [r, g, b]| {
+        let mut hue = [0.0f32; BLOCK];
+        let mut saturation = [0.0f32; BLOCK];
+        let mut lightness = [0.0f32; BLOCK];
+        for i in 0..BLOCK {
+            [hue[i], saturation[i], lightness[i]] = rgb_to_hsl([r[i], g[i], b[i]]);
+        }
 
-        let mut delta_h = 0.0;
-        let mut delta_s = 0.0;
-        let mut delta_l = 0.0;
+        let mut delta_h = [0.0f32; BLOCK];
+        let mut delta_s = [0.0f32; BLOCK];
+        let mut delta_l = [0.0f32; BLOCK];
+        for (center, s) in &ranges {
+            for i in 0..BLOCK {
+                // Hue distance with wrapping
+                let dist = (hue[i] - center).abs();
+                let dist = if dist > 0.5 { 1.0 - dist } else { dist };
 
-        for (center, s) in ranges.iter() {
-            // Hue distance with wrapping
-            let mut dist = (h - center).abs();
-            if dist > 0.5 {
-                dist = 1.0 - dist;
-            }
+                // A smooth falloff over 60 degrees on each side, so ranges overlap.
+                let t = dist / (60.0 / 360.0);
+                let weight = 1.0 - t * t * (3.0 - 2.0 * t);
+                let weight = if t < 1.0 { weight } else { 0.0 };
 
-            // Falloff: using a simple bell curve or linear falloff
-            // Width of influence. Typically ranges overlap.
-            // Let's use 60 deg (1/6) as total width of influence (30 deg each side).
-            let width = 60.0 / 360.0;
-            if dist < width {
-                // Quadratic falloff for smoothness
-                let t = dist / width;
-                let weight = 1.0 - t * t * (3.0 - 2.0 * t); // Smoothstep-like falloff
-
-                delta_h += s.hue * weight;
-                delta_s += s.saturation * weight;
-                delta_l += s.luminance * weight;
+                delta_h[i] += s.hue * weight;
+                delta_s[i] += s.saturation * weight;
+                delta_l[i] += s.luminance * weight;
             }
         }
 
-        // Apply adjustments
-        // Hue: wrap around
-        hsl[0] = (hsl[0] + delta_h * (30.0 / 360.0)).rem_euclid(1.0);
-
-        // Saturation/Luminosity: offset + clamp
-        hsl[1] = clamp(hsl[1] + delta_s, 0.0, 1.0);
-        hsl[2] = clamp(hsl[2] + delta_l, 0.0, 1.0);
-
-        let rgb_out = hsl_to_rgb(hsl);
-        pixel[0] = clamp_u8(rgb_out[0] * 255.0);
-        pixel[1] = clamp_u8(rgb_out[1] * 255.0);
-        pixel[2] = clamp_u8(rgb_out[2] * 255.0);
-        pixel[3] = a;
-    }
+        for i in 0..BLOCK {
+            // Hue wraps around, saturation and lightness end at their limits.
+            let h = fraction(hue[i] + delta_h[i] * (30.0 / 360.0));
+            let h = if h < 0.0 { h + 1.0 } else { h };
+            let s = clamp(saturation[i] + delta_s[i], 0.0, 1.0);
+            let l = clamp(lightness[i] + delta_l[i], 0.0, 1.0);
+            [r[i], g[i], b[i]] = hsl_to_rgb([h, s, l]);
+        }
+    });
 }
 
 fn curve_tables(settings: &CurvesSettings) -> ToneTables {
@@ -1550,59 +1599,62 @@ pub(crate) fn apply_split_toning_in_place(img: &mut RgbaImage, settings: &SplitT
     let shadow_rgb = hsl_to_rgb([shadow_h, shadow_s, 0.5]);
     let highlight_rgb = hsl_to_rgb([highlight_h, highlight_s, 0.5]);
 
-    for pixel in img.pixels_mut() {
-        let r = pixel[0] as f32 / 255.0;
-        let g = pixel[1] as f32 / 255.0;
-        let b = pixel[2] as f32 / 255.0;
+    // Balance shifts the midpoint from 0 (-1) to 1 (1).
+    let mid = 0.5 + balance * 0.5;
 
-        let lum = 0.299 * r + 0.587 * g + 0.114 * b;
-
-        // Balance shifts the midpoint. Midpoint is usually 0.5.
-        // If balance is -1, midpoint is 0. If balance is 1, midpoint is 1.
-        let mid = 0.5 + balance * 0.5;
-
+    map_blocks(img, |_, _, colors| {
         // Shadow/Highlight masks with smooth transition
-        let highlight_mask = clamp((lum - mid) / fmax(1.0 - mid, 0.01), 0.0, 1.0);
-        let shadow_mask = 1.0 - clamp(lum / fmax(mid, 0.01), 0.0, 1.0);
-
-        // Blending (Soft Light behavior)
-        fn soft_light(base: f32, blend: f32) -> f32 {
-            if blend < 0.5 {
-                base - (1.0 - 2.0 * blend) * base * (1.0 - base)
-            } else {
-                base + (2.0 * blend - 1.0)
-                    * (if base <= 0.25 {
-                        ((16.0 * base - 12.0) * base + 4.0) * base
-                    } else {
-                        base.sqrt()
-                    } - base)
+        let mut shadow_mask = [0.0f32; BLOCK];
+        let mut highlight_mask = [0.0f32; BLOCK];
+        for i in 0..BLOCK {
+            let lum = 0.299 * colors[0][i] + 0.587 * colors[1][i] + 0.114 * colors[2][i];
+            highlight_mask[i] = clamp((lum - mid) / fmax(1.0 - mid, 0.01), 0.0, 1.0);
+            shadow_mask[i] = 1.0 - clamp(lum / fmax(mid, 0.01), 0.0, 1.0);
+        }
+        for (strength, tint, mask) in [
+            (shadow_s, &shadow_rgb, &shadow_mask),
+            (highlight_s, &highlight_rgb, &highlight_mask),
+        ] {
+            if strength > 0.0 {
+                for (channel, blend) in colors.iter_mut().zip(tint) {
+                    soft_light(channel, *blend, mask);
+                }
             }
         }
+    });
+}
 
-        let mut r_out = r;
-        let mut g_out = g;
-        let mut b_out = b;
-
-        // Apply Shadow Tint
-        if shadow_s > 0.0 {
-            r_out = soft_light(r_out, shadow_rgb[0]) * shadow_mask + r_out * (1.0 - shadow_mask);
-            g_out = soft_light(g_out, shadow_rgb[1]) * shadow_mask + g_out * (1.0 - shadow_mask);
-            b_out = soft_light(b_out, shadow_rgb[2]) * shadow_mask + b_out * (1.0 - shadow_mask);
+/// Soft light with one strength for a whole channel, mixed in by a mask.
+#[inline(always)]
+fn soft_light(channel: &mut [f32; BLOCK], blend: f32, mask: &[f32; BLOCK]) {
+    let strength = 2.0 * blend - 1.0;
+    // The choice is made once per block. Dark tints need no square root.
+    if blend < 0.5 {
+        for (value, mask) in channel.iter_mut().zip(mask) {
+            let base = *value;
+            let tinted = base + strength * base * (1.0 - base);
+            *value = tinted * mask + base * (1.0 - mask);
         }
-
-        // Apply Highlight Tint
-        if highlight_s > 0.0 {
-            r_out = soft_light(r_out, highlight_rgb[0]) * highlight_mask
-                + r_out * (1.0 - highlight_mask);
-            g_out = soft_light(g_out, highlight_rgb[1]) * highlight_mask
-                + g_out * (1.0 - highlight_mask);
-            b_out = soft_light(b_out, highlight_rgb[2]) * highlight_mask
-                + b_out * (1.0 - highlight_mask);
+    } else {
+        for (value, mask) in channel.iter_mut().zip(mask) {
+            let base = *value;
+            let polynomial = ((16.0 * base - 12.0) * base + 4.0) * base;
+            let root = base.sqrt();
+            // Arithmetic instead of a choice, because the compiler turns that into a branch.
+            let dark = (base <= 0.25) as i32 as f32;
+            let target = polynomial * dark + root * (1.0 - dark);
+            let tinted = base + strength * (target - base);
+            *value = tinted * mask + base * (1.0 - mask);
         }
+    }
+}
 
-        pixel[0] = clamp_u8(r_out * 255.0);
-        pixel[1] = clamp_u8(g_out * 255.0);
-        pixel[2] = clamp_u8(b_out * 255.0);
+/// Replaces the colours of a row and keeps its alpha values.
+fn copy_colors(row: &mut [u8], colors: &[u8]) {
+    for (pixel, color) in row.chunks_exact_mut(4).zip(colors.chunks_exact(4)) {
+        let old = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+        let new = u32::from_le_bytes([color[0], color[1], color[2], color[3]]);
+        pixel.copy_from_slice(&((old & 0xff00_0000) | (new & 0x00ff_ffff)).to_le_bytes());
     }
 }
 
@@ -1618,8 +1670,6 @@ pub(crate) fn apply_vignette_in_place(
         return;
     }
 
-    let (width, height) = img.dimensions();
-
     // Vignette is calculated based on full image center
     let center_x = full_width as f32 / 2.0;
     let center_y = full_height as f32 / 2.0;
@@ -1632,66 +1682,31 @@ pub(crate) fn apply_vignette_in_place(
     let amount = clamp(settings.amount, -1.0, 1.0);
     let midpoint = clamp(settings.midpoint, 0.0, 1.0);
 
-    for y in 0..height {
-        let global_y = offset_y + y as i32;
-        let dy = (global_y as f32 - center_y) / radius_max_y;
-        let dy_abs = dy.abs();
-        let dy_sq = dy * dy;
+    let low = midpoint * (1.0 - 0.9 * feather);
+    let high = 1.0 + feather;
+    let range = fmax(high - low, 1e-5);
 
-        for x in 0..width {
-            let global_x = offset_x + x as i32;
-            let dx = (global_x as f32 - center_x) / radius_max_x;
-            let dx_abs = dx.abs();
-            let dx_sq = dx * dx;
+    map_blocks(img, |x, y, colors| {
+        let dy = ((offset_y + y as i32) as f32 - center_y) / radius_max_y;
+        let mut mask = [0.0f32; BLOCK];
+        for (i, mask) in mask.iter_mut().enumerate() {
+            let dx = ((offset_x + (x + i) as i32) as f32 - center_x) / radius_max_x;
+            let oval = (dx * dx + dy * dy).sqrt();
+            let rect = fmax(dx.abs(), dy.abs());
+            let mixed = oval * (1.0 - roundness) + rect * roundness;
+            let dist = if roundness >= 0.0 { mixed } else { oval };
 
-            // Distance calculation
-            let dist_oval = (dx_sq + dy_sq).sqrt();
-            let dist_rect = fmax(dx_abs, dy_abs);
-
-            let dist = if roundness >= 0.0 {
-                dist_oval * (1.0 - roundness) + dist_rect * roundness
-            } else {
-                dist_oval
-            };
-
-            // Vignette Falloff
-            let low = midpoint * (1.0 - 0.9 * feather);
-            let high = 1.0 + feather;
-
-            let t = (dist - low) / fmax(high - low, 1e-5);
-            let t = clamp(t, 0.0, 1.0);
-
-            let mask = t * t * (3.0 - 2.0 * t);
-
-            if mask > 0.0 {
-                let pixel = img.get_pixel_mut(x, y);
-
-                let r = pixel[0] as f32 / 255.0;
-                let g = pixel[1] as f32 / 255.0;
-                let b = pixel[2] as f32 / 255.0;
-
-                let mut r_out = r;
-                let mut g_out = g;
-                let mut b_out = b;
-
-                if amount < 0.0 {
-                    let factor = 1.0 - mask * amount.abs();
-                    r_out *= factor;
-                    g_out *= factor;
-                    b_out *= factor;
-                } else {
-                    let factor = mask * amount;
-                    r_out = r_out + (1.0 - r_out) * factor;
-                    g_out = g_out + (1.0 - g_out) * factor;
-                    b_out = b_out + (1.0 - b_out) * factor;
-                }
-
-                pixel[0] = clamp_u8(r_out * 255.0);
-                pixel[1] = clamp_u8(g_out * 255.0);
-                pixel[2] = clamp_u8(b_out * 255.0);
+            let t = clamp((dist - low) / range, 0.0, 1.0);
+            *mask = t * t * (3.0 - 2.0 * t);
+        }
+        for channel in colors {
+            for (value, mask) in channel.iter_mut().zip(&mask) {
+                let darker = *value * (1.0 - mask * amount.abs());
+                let lighter = *value + (1.0 - *value) * (mask * amount);
+                *value = if amount < 0.0 { darker } else { lighter };
             }
         }
-    }
+    });
 }
 
 pub(crate) fn apply_sharpen_in_place(img: &mut RgbaImage, settings: &SharpenSettings) {
@@ -1711,6 +1726,7 @@ pub(crate) fn apply_sharpen_in_place(img: &mut RgbaImage, settings: &SharpenSett
     let source = img.as_raw().clone();
     let mut vertical = vec![0.0f32; stride];
     let mut blurred = vec![0.0f32; stride];
+    let mut result = vec![0u8; stride];
     let buffer: &mut [u8] = img;
     for (out, (top, weights)) in buffer.chunks_exact_mut(stride).zip(&rows) {
         vertical.fill(0.0);
@@ -1739,15 +1755,16 @@ pub(crate) fn apply_sharpen_in_place(img: &mut RgbaImage, settings: &SharpenSett
             }
         }
 
-        for (pixel, blur) in out.chunks_exact_mut(4).zip(blurred.chunks_exact(4)) {
-            for c in 0..3 {
-                let value = pixel[c] as f32;
-                let diff = value - clamp_u8(blur[c] + 0.5) as f32;
-                if diff.abs() * 255.0 >= settings.threshold {
-                    pixel[c] = clamp_u8(value + diff * settings.amount);
-                }
-            }
+        // All four channels alike, which suits SIMD. The alpha result is dropped.
+        for ((result, value), blur) in result.iter_mut().zip(&*out).zip(&blurred) {
+            let value = *value as f32;
+            let blur = clamp(blur + 0.5, 0.0, 255.0) as i32 as f32;
+            let diff = value - blur;
+            let sharpened = value + diff * settings.amount;
+            let changed = diff.abs() * 255.0 >= settings.threshold;
+            *result = clamp_u8(if changed { sharpened } else { value });
         }
+        copy_colors(out, &result);
     }
 }
 
@@ -1797,60 +1814,75 @@ fn apply_clarity_with_radius(img: &mut RgbaImage, settings: &ClaritySettings, ra
     let stride = width * 4;
     let mean = BoxMean::new(2 * radius + 1);
 
+    // The sums of the four channels of a pixel share one number with 16 bits each.
+    // They fit because the radius is at most 100.
+    debug_assert!(2 * radius < 256);
     let mut horizontal = vec![0u8; stride * height];
+    let mut line_sums = vec![0u16; stride];
+    let mut padded = vec![0u64; width + 2 * radius + 1];
     for (line, out) in img
         .chunks_exact(stride)
         .zip(horizontal.chunks_exact_mut(stride))
     {
-        let pixel = |x: usize| -> [u32; 3] {
-            let at = x.min(width - 1) * 4;
-            [line[at] as u32, line[at + 1] as u32, line[at + 2] as u32]
-        };
-        let mut sums = pixel(0).map(|value| value * (radius as u32 + 1));
-        for x in 1..=radius {
-            let entering = pixel(x);
-            for c in 0..3 {
-                sums[c] += entering[c];
-            }
+        // The edge pixels repeat outside the image.
+        let inner = &mut padded[radius..radius + width];
+        for (value, pixel) in inner.iter_mut().zip(line.chunks_exact(4)) {
+            *value = spread_channels(u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]));
         }
-        for (x, target) in out.chunks_exact_mut(4).enumerate() {
-            for c in 0..3 {
-                target[c] = mean.of(sums[c]);
+        let (first, last) = (inner[0], inner[width - 1]);
+        padded[..radius].fill(first);
+        padded[radius + width..].fill(last);
+
+        let mut sum: u64 = padded[..2 * radius].iter().sum();
+        let entering = &padded[2 * radius..];
+        for ((target, entering), leaving) in
+            line_sums.chunks_exact_mut(4).zip(entering).zip(&padded)
+        {
+            sum += entering;
+            for (c, value) in target.iter_mut().enumerate() {
+                *value = (sum >> (16 * c)) as u16;
             }
-            let entering = pixel(x + radius + 1);
-            let leaving = pixel(x.saturating_sub(radius));
-            for c in 0..3 {
-                sums[c] = sums[c] + entering[c] - leaving[c];
-            }
+            sum -= leaving;
+        }
+        for (target, sum) in out.iter_mut().zip(&line_sums) {
+            *target = mean.of(*sum);
         }
     }
 
     // Whole rows at a time, which reads the memory in order.
     let row = |y: usize| &horizontal[y.min(height - 1) * stride..][..stride];
-    let mut sums: Vec<u32> = row(0)
+    let mut sums: Vec<u16> = row(0)
         .iter()
-        .map(|value| *value as u32 * (radius as u32 + 1))
+        .map(|value| *value as u16 * (radius as u16 + 1))
         .collect();
     for y in 1..=radius {
         for (sum, value) in sums.iter_mut().zip(row(y)) {
-            *sum += *value as u32;
+            *sum += *value as u16;
         }
     }
+    let mut result = vec![0u8; stride];
     let buffer: &mut [u8] = img;
     for (y, out) in buffer.chunks_exact_mut(stride).enumerate() {
-        for (pixel, sums) in out.chunks_exact_mut(4).zip(sums.chunks_exact(4)) {
-            for c in 0..3 {
-                let value = pixel[c] as f32;
-                let blurred = mean.of(sums[c]) as f32;
-                pixel[c] = clamp_u8(value + (value - blurred) * settings.amount);
-            }
+        for ((result, value), sum) in result.iter_mut().zip(&*out).zip(&sums) {
+            let value = *value as f32;
+            let blurred = mean.of(*sum) as i32 as f32;
+            *result = clamp_u8(value + (value - blurred) * settings.amount);
         }
+        copy_colors(out, &result);
         let entering = row(y + radius + 1);
         let leaving = row(y.saturating_sub(radius));
         for ((sum, entering), leaving) in sums.iter_mut().zip(entering).zip(leaving) {
-            *sum = *sum + *entering as u32 - *leaving as u32;
+            *sum = *sum + *entering as u16 - *leaving as u16;
         }
     }
+}
+
+/// Spreads the four bytes of a pixel over four numbers of 16 bits.
+#[inline(always)]
+fn spread_channels(pixel: u32) -> u64 {
+    let value = pixel as u64;
+    let value = (value | (value << 16)) & 0x0000_ffff_0000_ffff;
+    (value | (value << 8)) & 0x00ff_00ff_00ff_00ff
 }
 
 /// Divides sums of `count` bytes without a division per value.
@@ -1864,8 +1896,8 @@ impl BoxMean {
     /// Rounded down. The fractions of the exact result are at least `1 / count` apart,
     /// so the small offset only makes up for the rounding of the factor.
     #[inline(always)]
-    fn of(&self, sum: u32) -> u8 {
-        clamp_u8(sum as f32 * self.0 + 0.001)
+    fn of(&self, sum: u16) -> u8 {
+        clamp_u8(sum as i32 as f32 * self.0 + 0.001)
     }
 }
 
@@ -1886,25 +1918,20 @@ pub(crate) fn apply_dehaze_in_place(img: &mut RgbaImage, settings: &DehazeSettin
     // J(x) = (I(x) - A) / max(T(x), 0.1) + A
     // Taking A = 1.0 (255) approx.
 
-    for pixel in img.pixels_mut() {
-        let r = pixel[0] as f32 / 255.0;
-        let g = pixel[1] as f32 / 255.0;
-        let b = pixel[2] as f32 / 255.0;
-
-        let dark = fmin(fmin(r, g), b);
-        let transm = 1.0 - amount * dark;
-        let transm = fmax(transm, 0.1); // Prevent div by zero
-
-        // Recover: J = (I - 1) / t + 1
-        // (Assuming Atmosphere is white)
-        let r_new = (r - 1.0) / transm + 1.0;
-        let g_new = (g - 1.0) / transm + 1.0;
-        let b_new = (b - 1.0) / transm + 1.0;
-
-        pixel[0] = clamp_u8(r_new * 255.0);
-        pixel[1] = clamp_u8(g_new * 255.0);
-        pixel[2] = clamp_u8(b_new * 255.0);
-    }
+    map_blocks(img, |_, _, colors| {
+        let mut transmission = [0.0f32; BLOCK];
+        for (i, value) in transmission.iter_mut().enumerate() {
+            let dark = fmin(fmin(colors[0][i], colors[1][i]), colors[2][i]);
+            // The limit prevents a division by zero.
+            *value = fmax(1.0 - amount * dark, 0.1);
+        }
+        // Recover: J = (I - 1) / t + 1, assuming white haze
+        for channel in colors {
+            for (value, transmission) in channel.iter_mut().zip(&transmission) {
+                *value = (*value - 1.0) / transmission + 1.0;
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -2708,7 +2735,7 @@ mod tests {
         for count in [17usize, 45, 111, 201] {
             let mean = BoxMean::new(count);
             for sum in 0..=255 * count as u32 {
-                assert_eq!(mean.of(sum) as u32, sum / count as u32);
+                assert_eq!(mean.of(sum as u16) as u32, sum / count as u32);
             }
         }
     }
@@ -2763,6 +2790,57 @@ mod tests {
                 assert_eq!(kept, plain, "{json}");
             }
             assert!(pipeline.kept.len() <= PreviewPipeline::KEPT_IMAGES);
+        }
+    }
+
+    #[test]
+    fn hsl_conversion_survives_a_round_trip() {
+        for r in (0..=255u32).step_by(15) {
+            for g in (0..=255u32).step_by(15) {
+                for b in (0..=255u32).step_by(15) {
+                    let rgb = [r, g, b].map(|value| value as f32 / 255.0);
+                    let back = hsl_to_rgb(rgb_to_hsl(rgb));
+                    for c in 0..3 {
+                        assert!((rgb[c] - back[c]).abs() < 1e-3, "{rgb:?} {back:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blocks_do_not_depend_on_the_width_and_keep_alpha() {
+        let settings: QuickFixAdjustments = serde_json::from_str(
+            r#"{"hsl":{"red":{"hue":0.5,"saturation":0.4,"luminance":0.1},"blue":{"hue":-1.0,"saturation":-0.5,"luminance":0.2}},
+                "splitToning":{"shadowHue":220,"shadowSat":0.4,"highlightHue":40,"highlightSat":0.3,"balance":0.1},
+                "dehaze":{"amount":0.5}}"#,
+        )
+        .unwrap();
+        let pixels: Vec<u8> = (0..19u32)
+            .flat_map(|i| [i * 13 % 256, i * 47 % 256, i * 91 % 256, i * 14 % 256])
+            .map(|value| value as u8)
+            .collect();
+        let (row, ..) = process_frame_internal(&pixels, 19, 1, &settings, None).unwrap();
+        let (column, ..) = process_frame_internal(&pixels, 1, 19, &settings, None).unwrap();
+        assert_eq!(row, column);
+        for (old, new) in pixels.chunks_exact(4).zip(row.chunks_exact(4)) {
+            assert_eq!(old[3], new[3]);
+        }
+    }
+
+    #[test]
+    fn clarity_and_sharpen_keep_alpha() {
+        let settings: QuickFixAdjustments = serde_json::from_str(
+            r#"{"clarity":{"amount":0.7},"sharpen":{"amount":0.8,"radius":1.5,"threshold":0.0}}"#,
+        )
+        .unwrap();
+        let mut pixels = gradient(40, 30);
+        for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            pixel[3] = (i % 256) as u8;
+        }
+        let (result, ..) = process_frame_internal(&pixels, 40, 30, &settings, None).unwrap();
+        for (old, new) in pixels.chunks_exact(4).zip(result.chunks_exact(4)) {
+            assert_eq!(old[3], new[3]);
         }
     }
 }
