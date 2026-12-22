@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.4](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.4.3...v0.4.4) (2026-12-22)
+
+
+### Performance Improvements
+
+* build with Rust 1.100, which generates faster SIMD code ([#83](https://github.com/JoMe92/arciva-chroma-lab/issues/83)) ([0b6fdef](https://github.com/JoMe92/arciva-chroma-lab/commit/0b6fdefdda744ce19ebc7aa86b95509e6fd1ff34))
+* calculate every pair of pixels once when denoising ([#84](https://github.com/JoMe92/arciva-chroma-lab/issues/84)) ([4922bc9](https://github.com/JoMe92/arciva-chroma-lab/commit/4922bc9cd441234425541632f33977b69f09aca2))
+
 ## [0.4.3](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.4.2...v0.4.3) (2026-12-22)
 
 
