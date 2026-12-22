@@ -227,7 +227,7 @@ pub fn final_render_tiled(
         .as_ref()
         .is_some_and(|d| d.k1.abs() > 1e-5 || d.k2.abs() > 1e-5);
     // Without a geometric change pixels are copied instead of resampled.
-    let resamples = d_matrix.is_some() || flips || distorts || sin_a.abs() > 1e-6;
+    let resamples = d_matrix.is_some() || flips || distorts || sin_a.abs() > 1e-6 || cos_a < 0.0;
 
     let render_tile = |x: u32, y: u32| -> RgbaImage {
         let limit_w = std::cmp::min(tile_size, final_w - x);
@@ -3225,5 +3225,20 @@ mod tests {
         for i in center..center + 40 {
             assert!(tiled[i].abs_diff(preview[i]) <= 1);
         }
+    }
+
+    #[test]
+    fn tiled_half_turn_rotates() {
+        let data = gradient(60, 40);
+        let adjustments = QuickFixAdjustments {
+            crop: Some(CropSettings {
+                rotation: Some(180.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (out, _, _) = final_render_tiled(&data, 60, 40, &adjustments, None).unwrap();
+        let last = data.len() - 4;
+        assert!(out[0].abs_diff(data[last]) <= 1 && out[1].abs_diff(data[last + 1]) <= 1);
     }
 }
