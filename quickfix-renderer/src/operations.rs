@@ -53,7 +53,7 @@ pub fn compute_histogram(data: &[u8]) -> Vec<u32> {
     let mut histogram = vec![0u32; 256 * 3]; // R, G, B concatenated
 
     // Each pixel is 4 bytes: R, G, B, A
-    for chunk in data.chunks_exact(4) {
+    for chunk in data.as_chunks::<4>().0 {
         let r = chunk[0] as usize;
         let g = chunk[1] as usize;
         let b = chunk[2] as usize;
@@ -632,7 +632,7 @@ fn sample_bicubic(img: &RgbaImage, u: f32, v: f32) -> Rgba<u8> {
         // The edge pixels repeat outside the image.
         for (i, line) in block.iter_mut().enumerate() {
             let row = (top + i as i32).clamp(0, height - 1) as usize * stride;
-            for (j, pixel) in line.chunks_exact_mut(4).enumerate() {
+            for (j, pixel) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let column = (left + j as i32).clamp(0, width - 1) as usize * 4;
                 pixel.copy_from_slice(&data[row + column..][..4]);
             }
@@ -647,7 +647,7 @@ fn sample_bicubic(img: &RgbaImage, u: f32, v: f32) -> Rgba<u8> {
         }
     }
     let mut result = [0.0f32; 4];
-    for (pixel, weight) in row.chunks_exact(4).zip(&weights_x) {
+    for (pixel, weight) in row.as_chunks::<4>().0.iter().zip(&weights_x) {
         for (sum, value) in result.iter_mut().zip(pixel) {
             *sum += value * weight;
         }
@@ -873,7 +873,7 @@ impl ToneTables {
 
     fn apply(&self, img: &mut RgbaImage) {
         let [red, green, blue] = &self.0;
-        for pixel in img.chunks_exact_mut(4) {
+        for pixel in img.as_chunks_mut::<4>().0 {
             pixel[0] = red[pixel[0] as usize];
             pixel[1] = green[pixel[1] as usize];
             pixel[2] = blue[pixel[2] as usize];
@@ -987,7 +987,7 @@ fn apply_grain_noise(
     for (y, row) in img.chunks_exact_mut(width as usize * 4).enumerate() {
         let ny = (offset_y.wrapping_add(y as u32) / scale) as usize % NOISE_TILE_SIZE;
         let noise_row = &noise.unit[ny * NOISE_TILE_SIZE..][..NOISE_TILE_SIZE];
-        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let nx = (offset_x.wrapping_add(x as u32) / scale) as usize % NOISE_TILE_SIZE;
             let value = noise_row[nx] * noise.sigma;
             for channel in &mut pixel[..3] {
@@ -1081,7 +1081,7 @@ pub(crate) fn apply_denoise_in_place(img: &mut RgbaImage, settings: &DenoiseSett
 
         let us = &chroma_u[start..][..width];
         let vs = &chroma_v[start..][..width];
-        for (x, px) in out_row.chunks_exact_mut(4).enumerate() {
+        for (x, px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let out_y = if smooth_luminance {
                 sums[x] / totals[x]
             } else {
@@ -1173,7 +1173,7 @@ fn map_blocks(img: &mut RgbaImage, mut map: impl FnMut(usize, usize, &mut [[f32;
             let mut block = [0u8; BLOCK * 4];
             block[..pixels.len()].copy_from_slice(pixels);
             let mut packed = [0u32; BLOCK];
-            for (value, bytes) in packed.iter_mut().zip(block.chunks_exact(4)) {
+            for (value, bytes) in packed.iter_mut().zip(block.as_chunks::<4>().0) {
                 *value = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             }
             let mut colors = [[0.0f32; BLOCK]; 3];
@@ -1192,7 +1192,7 @@ fn map_blocks(img: &mut RgbaImage, mut map: impl FnMut(usize, usize, &mut [[f32;
                     *packed |= level << (8 * c);
                 }
             }
-            for (value, bytes) in packed.iter().zip(block.chunks_exact_mut(4)) {
+            for (value, bytes) in packed.iter().zip(block.as_chunks_mut::<4>().0) {
                 bytes.copy_from_slice(&value.to_le_bytes());
             }
             pixels.copy_from_slice(&block[..pixels.len()]);
@@ -1651,7 +1651,12 @@ fn soft_light(channel: &mut [f32; BLOCK], blend: f32, mask: &[f32; BLOCK]) {
 
 /// Replaces the colours of a row and keeps its alpha values.
 fn copy_colors(row: &mut [u8], colors: &[u8]) {
-    for (pixel, color) in row.chunks_exact_mut(4).zip(colors.chunks_exact(4)) {
+    for (pixel, color) in row
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(colors.as_chunks::<4>().0)
+    {
         let old = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
         let new = u32::from_le_bytes([color[0], color[1], color[2], color[3]]);
         pixel.copy_from_slice(&((old & 0xff00_0000) | (new & 0x00ff_ffff)).to_le_bytes());
@@ -1826,7 +1831,7 @@ fn apply_clarity_with_radius(img: &mut RgbaImage, settings: &ClaritySettings, ra
     {
         // The edge pixels repeat outside the image.
         let inner = &mut padded[radius..radius + width];
-        for (value, pixel) in inner.iter_mut().zip(line.chunks_exact(4)) {
+        for (value, pixel) in inner.iter_mut().zip(line.as_chunks::<4>().0) {
             *value = spread_channels(u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]));
         }
         let (first, last) = (inner[0], inner[width - 1]);
@@ -1835,8 +1840,12 @@ fn apply_clarity_with_radius(img: &mut RgbaImage, settings: &ClaritySettings, ra
 
         let mut sum: u64 = padded[..2 * radius].iter().sum();
         let entering = &padded[2 * radius..];
-        for ((target, entering), leaving) in
-            line_sums.chunks_exact_mut(4).zip(entering).zip(&padded)
+        for ((target, entering), leaving) in line_sums
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(entering)
+            .zip(&padded)
         {
             sum += entering;
             for (c, value) in target.iter_mut().enumerate() {
@@ -2136,7 +2145,7 @@ mod tests {
 
         assert_eq!(hist.len(), 768);
         assert_eq!(hist[255], 2); // Red bin 255
-        assert_eq!(hist[256 + 0], 2); // Green bin 0
+        assert_eq!(hist[256], 2); // Green bin 0
         assert_eq!(hist[512 + 100], 2); // Blue bin 100
         assert_eq!(hist[0], 0); // Red bin 0 should be 0
     }
@@ -2823,7 +2832,7 @@ mod tests {
         let (row, ..) = process_frame_internal(&pixels, 19, 1, &settings, None).unwrap();
         let (column, ..) = process_frame_internal(&pixels, 1, 19, &settings, None).unwrap();
         assert_eq!(row, column);
-        for (old, new) in pixels.chunks_exact(4).zip(row.chunks_exact(4)) {
+        for (old, new) in pixels.as_chunks::<4>().0.iter().zip(row.as_chunks::<4>().0) {
             assert_eq!(old[3], new[3]);
         }
     }
@@ -2835,11 +2844,16 @@ mod tests {
         )
         .unwrap();
         let mut pixels = gradient(40, 30);
-        for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+        for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             pixel[3] = (i % 256) as u8;
         }
         let (result, ..) = process_frame_internal(&pixels, 40, 30, &settings, None).unwrap();
-        for (old, new) in pixels.chunks_exact(4).zip(result.chunks_exact(4)) {
+        for (old, new) in pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(result.as_chunks::<4>().0)
+        {
             assert_eq!(old[3], new[3]);
         }
     }
