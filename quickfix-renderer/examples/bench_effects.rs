@@ -5,7 +5,10 @@
 //!         `node scripts/run-wasi.mjs target/wasm32-wasip1/release/examples/bench_effects.wasm`
 //!
 //! An argument limits the run to the effect of that name.
-use quickfix_renderer::{operations::process_frame_internal, QuickFixAdjustments};
+use quickfix_renderer::{
+    operations::{process_frame_internal, PreviewPipeline},
+    QuickFixAdjustments,
+};
 use std::time::Instant;
 
 const EFFECTS: &[(&str, &str)] = &[
@@ -54,6 +57,10 @@ const EFFECTS: &[(&str, &str)] = &[
     (
         "sharpen wide",
         r#"{"sharpen":{"amount":0.8,"radius":2.7,"threshold":300.0}}"#,
+    ),
+    (
+        "denoise luminance",
+        r#"{"denoise":{"luminance":0.3,"color":0.0}}"#,
     ),
     ("denoise", r#"{"denoise":{"luminance":0.5,"color":0.5}}"#),
     (
@@ -110,5 +117,23 @@ fn main() {
         times.sort_unstable();
         let median = times[times.len() / 2] as f64 / 1000.0;
         println!("{name:<24}{median:>8.1} ms  {hash:016x}");
+    }
+
+    if only.is_some() {
+        return;
+    }
+    // A slider of a rotated and denoised photo: only the first render runs all steps.
+    let mut pipeline = PreviewPipeline::default();
+    for step in 0..4 {
+        let json = format!(
+            r#"{{"crop":{{"rotation":5.0}},"denoise":{{"luminance":0.5,"color":0.5}},"exposure":{{"exposure":0.{step}}}}}"#
+        );
+        let adjustments: QuickFixAdjustments = serde_json::from_str(&json).unwrap();
+        let start = Instant::now();
+        pipeline
+            .process(&data, width, height, &adjustments, None)
+            .unwrap();
+        let time = start.elapsed().as_micros() as f64 / 1000.0;
+        println!("{:<24}{time:>8.1} ms", format!("exposure slider {step}"));
     }
 }
