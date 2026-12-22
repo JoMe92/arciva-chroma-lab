@@ -1,0 +1,8 @@
+packages:
+  - '.'
+
+allowBuilds:
+  esbuild: true
+
+overrides:
+  'minimatch@10': '>=11.0.8 <12'

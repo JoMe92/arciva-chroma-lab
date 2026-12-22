@@ -39,9 +39,11 @@ ctx.onmessage = async (e: MessageEvent<WorkerMessage>) => {
                 const { rendererOptions } = msg.payload;
 
                 // Reconstruct options from payload
-                // @ts-ignore
-                const backend = msg.payload.rendererOptions.backend || 'auto';
-                const options = new RendererOptions(backend === 'auto' ? undefined : backend);
+                const preferredBackend = rendererOptions?.preferredBackend ?? rendererOptions?.backend;
+                const options = new RendererOptions(
+                    !preferredBackend || preferredBackend === 'auto' ? undefined : preferredBackend,
+                    rendererOptions?.maxPreviewSize
+                );
 
                 renderer = await QuickFixRenderer.init(options);
                 const response: WorkerResponse = {

@@ -28,6 +28,9 @@ export default defineConfig({
   optimizeDeps: {
     exclude: ['quickfix-renderer']
   },
+  build: {
+    target: 'esnext',
+  },
   server: {
     fs: {
       allow: ['../..']
