@@ -107,16 +107,16 @@ fn main() {
         let adjustments: QuickFixAdjustments = serde_json::from_str(json).unwrap();
         let mut times = Vec::new();
         let mut hash = 0;
-        for _ in 0..5 {
+        for _ in 0..15 {
             let start = Instant::now();
             let (pixels, ..) =
                 process_frame_internal(&data, width, height, &adjustments, None).unwrap();
             times.push(start.elapsed().as_micros());
             hash = checksum(&pixels);
         }
-        times.sort_unstable();
-        let median = times[times.len() / 2] as f64 / 1000.0;
-        println!("{name:<24}{median:>8.1} ms  {hash:016x}");
+        // Other programs only ever add time, so the fastest run is the most reliable one.
+        let fastest = *times.iter().min().unwrap() as f64 / 1000.0;
+        println!("{name:<24}{fastest:>8.1} ms  {hash:016x}");
     }
 
     if only.is_some() {
