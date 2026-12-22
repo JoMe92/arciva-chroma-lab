@@ -1,4 +1,4 @@
-use crate::renderer::{Renderer, RendererError};
+use crate::renderer::{RenderedFrame, Renderer, RendererError};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
@@ -466,7 +466,7 @@ impl Renderer for CpuRenderer {
         height: u32,
         settings: &QuickFixAdjustments,
         _source_id: Option<&str>,
-    ) -> Result<(Vec<u8>, Vec<u32>), RendererError> {
+    ) -> Result<RenderedFrame, RendererError> {
         // We need to copy data because process_frame_internal takes &mut [u8]
         let mut data_vec = data.to_vec();
 
@@ -482,10 +482,15 @@ impl Renderer for CpuRenderer {
             .and_then(|id| self.luts.get(id))
             .map(|(d, s)| (d.as_slice(), *s));
 
-        let (res, _, _, histogram) =
+        let (data, width, height, histogram) =
             operations::process_frame_internal(&mut data_vec, width, height, settings, lut_ref)
                 .map_err(RendererError::RenderFailed)?;
-        Ok((res, histogram))
+        Ok(RenderedFrame {
+            data,
+            width,
+            height,
+            histogram,
+        })
     }
     async fn render_to_canvas(
         &mut self,
@@ -661,29 +666,19 @@ impl QuickFixRenderer {
     ) -> Result<FrameResult, JsValue> {
         let adjustments: QuickFixAdjustments = serde_wasm_bindgen::from_value(adjustments)?;
 
-        // Debug Log
-        use web_sys::console;
-        console::log_1(
-            &format!(
-                "WASM: Processing frame. Crop rect: {:?}",
-                adjustments.crop.as_ref().and_then(|c| c.rect.as_ref())
-            )
-            .into(),
-        );
-
         let source_id = options.as_ref().and_then(|o| o.source_id.as_deref());
 
-        let (result_data, histogram) = self
+        let frame = self
             .renderer
             .render(data, width, height, &adjustments, source_id)
             .await
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
         Ok(FrameResult {
-            data: result_data,
-            width,
-            height,
-            histogram,
+            data: frame.data,
+            width: frame.width,
+            height: frame.height,
+            histogram: frame.histogram,
         })
     }
 
@@ -729,37 +724,7 @@ impl QuickFixRenderer {
     ) -> Result<FrameResult, JsValue> {
         let adjustments: QuickFixAdjustments = serde_wasm_bindgen::from_value(adjustments)?;
 
-        // Debug Log
-        use web_sys::console;
-        console::log_1(&"WASM: Starting final_render (tiled)".into());
-
-        // Extract LUT if available in CPU renderer or passed separately?
-        // Currently final_render doesn't support WebGPU/WebGL backends easily because they are coupled to context.
-        // It makes sense to run final_render on CPU to avoid GPU limits for huge exports, or implementing tiled GPU usage.
-        // Given the requirement "process full-resolution... without crashing", CPU tiling is safest.
-
-        // We'll borrow LUT from the renderer if it's a CpuRenderer, or we might need to properly pass it.
-        // But `self.renderer` is a trait object.
-        // Actually, we can just strictly use the CPU implementation for final export for now.
-        // Or we should update the Renderer trait to support `final_render`.
-        // Simplest: Call operations::final_render_tiled directly here.
-        // But what about LUT?
-        // We can expose LUT getter in Renderer trait or just ignore LUT for now if not critical, OR better:
-        // Assume user passed LUT in `adjustments.lut` but the DATA is separate.
-        // The `QuickFixRenderer` has a `set_lut` method.
-        // But `operations::final_render_tiled` takes `lut_buffer`.
-        // We don't have easy access to the LUT stored inside `Box<dyn Renderer>`.
-        // But wait, `CpuRenderer` has `lut` field.
-        // If we cast `self.renderer` to `CpuRenderer`, we can get it.
-        // But if `self.renderer` is `WebGpuRenderer`, the LUT is in a texture.
-        // So for `final_render`, we might need the user to re-supply the LUT or cache it in `QuickFixRenderer`.
-
-        // Strategy: Add `lut_cache` to `QuickFixRenderer` struct in `lib.rs`!
-        // When `set_lut` is called, store it there too.
-
-        // For now, let's implement the method and use a workaround or fix the struct.
-        // I will just modify the struct fields in a moment.
-
+        // Exports always run on the CPU: tiles avoid GPU texture limits.
         // Use cached LUT
         let lut_ref = self.lut_cache.as_ref().map(|(d, s)| (d.as_slice(), *s));
 
@@ -996,9 +961,10 @@ mod tests {
             ..Default::default()
         };
 
-        let (res_a, _) =
+        let res_a =
             futures::executor::block_on(renderer.render(&input_data, width, 1, &settings_a, None))
-                .unwrap();
+                .unwrap()
+                .data;
 
         assert!(res_a[0] > 200); // Red
         assert!(res_a[1] < 50); // Green
@@ -1014,9 +980,10 @@ mod tests {
             ..Default::default()
         };
 
-        let (res_b, _) =
+        let res_b =
             futures::executor::block_on(renderer.render(&input_data, width, 1, &settings_b, None))
-                .unwrap();
+                .unwrap()
+                .data;
 
         assert!(res_b[0] < 50); // Red
         assert!(res_b[2] > 200); // Blue
@@ -1031,9 +998,10 @@ mod tests {
             ..Default::default()
         };
 
-        let (res_c, _) =
+        let res_c =
             futures::executor::block_on(renderer.render(&input_data, width, 1, &settings_c, None))
-                .unwrap();
+                .unwrap()
+                .data;
         // Should be original gray
         assert!((res_c[0] as i32 - 128).abs() < 5);
         assert!((res_c[1] as i32 - 128).abs() < 5);

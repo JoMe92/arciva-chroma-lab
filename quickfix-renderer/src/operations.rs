@@ -193,9 +193,6 @@ pub fn final_render_tiled(
         }
     }
 
-    // Allocate final buffer
-    let mut result_buffer = vec![0u8; (final_w * final_h * 4) as usize];
-
     // Convert source to image for random access
     // Note: This allocation is unavoidable unless we use raw pointers/unsafe heavily for the source.
     let source_img =
@@ -204,7 +201,20 @@ pub fn final_render_tiled(
 
     // Tiling config
     let tile_size: u32 = 512;
-    let padding: i32 = 128; // Covers clarity(100) + sharpen(approx)
+    // Only effects that look at neighbouring pixels need a border around each tile.
+    let clarity_radius = clarity_radius(final_w, final_h);
+    let mut padding: i32 = 0;
+    if adjustments.denoise.is_some() {
+        padding += 2;
+    }
+    if adjustments.clarity.is_some() {
+        padding += clarity_radius as i32;
+    }
+    if let Some(sharpen) = &adjustments.sharpen {
+        // Reach of the Gaussian kernel used by `image::imageops::blur`.
+        padding += (sharpen.radius.max(0.1) * 2.0).ceil() as i32 + 1;
+    }
+    let noise = adjustments.grain.as_ref().and_then(grain_noise);
 
     let d_matrix = if let Some(geo) = &adjustments.geometry {
         let v = clamp(geo.vertical.unwrap_or(0.0), -1.0, 1.0);
@@ -279,126 +289,140 @@ pub fn final_render_tiled(
     } else {
         (0, 0)
     };
-    // step_by requires usize
-    for y in (0..final_h).step_by(tile_size as usize) {
-        for x in (0..final_w).step_by(tile_size as usize) {
-            let limit_w = std::cmp::min(tile_size, final_w - x);
-            let limit_h = std::cmp::min(tile_size, final_h - y);
+    let flips = adjustments
+        .geometry
+        .as_ref()
+        .is_some_and(|g| g.flip_horizontal.unwrap_or(false) || g.flip_vertical.unwrap_or(false));
+    let distorts = adjustments
+        .distortion
+        .as_ref()
+        .is_some_and(|d| d.k1.abs() > 1e-5 || d.k2.abs() > 1e-5);
+    // Without a geometric change pixels are copied instead of resampled.
+    let resamples = d_matrix.is_some() || flips || distorts || sin_a.abs() > 1e-6;
 
-            // Define padded region in Final Image Frame
-            let pad_x = x as i32 - padding;
-            let pad_y = y as i32 - padding;
-            let pad_w = limit_w as i32 + padding * 2;
-            let pad_h = limit_h as i32 + padding * 2;
+    let render_tile = |x: u32, y: u32| -> RgbaImage {
+        let limit_w = std::cmp::min(tile_size, final_w - x);
+        let limit_h = std::cmp::min(tile_size, final_h - y);
 
-            // ...
+        // Define padded region in Final Image Frame
+        let pad_x = x as i32 - padding;
+        let pad_y = y as i32 - padding;
+        let pad_w = limit_w as i32 + padding * 2;
+        let pad_h = limit_h as i32 + padding * 2;
 
-            // We need to iterate this padded region, mapping each pixel back to source
-            // The mapping pipeline:
-            // Final(px, py) -> Rotated(rx, ry) -> Geometry(gx, gy) -> Distorted(dx, dy) -> Source(sx, sy)
+        // We need to iterate this padded region, mapping each pixel back to source
+        // The mapping pipeline:
+        // Final(px, py) -> Rotated(rx, ry) -> Geometry(gx, gy) -> Distorted(dx, dy) -> Source(sx, sy)
 
-            let mut tile_buffer = RgbaImage::new(pad_w as u32, pad_h as u32);
+        let mut tile_buffer = RgbaImage::new(pad_w as u32, pad_h as u32);
 
-            for ty in 0..pad_h {
-                for tx in 0..pad_w {
-                    let global_out_x = pad_x + tx;
-                    let global_out_y = pad_y + ty;
+        for ty in 0..pad_h {
+            for tx in 0..pad_w {
+                // The border repeats the edge pixels of the frame.
+                let global_out_x = (pad_x + tx).clamp(0, final_w as i32 - 1);
+                let global_out_y = (pad_y + ty).clamp(0, final_h as i32 - 1);
 
-                    // 1. Map Final -> Rotated (Reverse Crop)
-                    // Rotated Space has same origin, just offset by the crop.
-                    let r_x = global_out_x + crop_off_x;
-                    let r_y = global_out_y + crop_off_y;
+                // 1. Map Final -> Rotated (Reverse Crop)
+                // Rotated Space has same origin, just offset by the crop.
+                let r_x = global_out_x + crop_off_x;
+                let r_y = global_out_y + crop_off_y;
 
-                    // 2. Map Rotated -> Geometry Output (Reverse Rotation)
-                    // Rotation is around center of image.
-                    // Image Size is Source Size.
-                    // output coords relative to center:
-                    let dx = r_x as f32 - src_cx;
-                    let dy = r_y as f32 - src_cy;
+                if !resamples {
+                    let pixel = get_pixel_clamped(&source_img, r_x, r_y);
+                    tile_buffer.put_pixel(tx as u32, ty as u32, pixel);
+                    continue;
+                }
 
-                    // Backwards rotation (dest -> src)
-                    // src_x = x * cos - y * sin (if mapping dest to source for "Rotate by Theta")
-                    // In apply_crop_rotate: src_dx = dx * cos + dy * sin. (using -angle)
-                    // Here we use the precomputed cos/sin which were already for -angle.
-                    let g_u = dx * cos_a + dy * sin_a + src_cx;
-                    let g_v = -dx * sin_a + dy * cos_a + src_cy;
+                // 2. Map Rotated -> Geometry Output (Reverse Rotation)
+                // Rotation is around center of image.
+                // Image Size is Source Size.
+                // output coords relative to center:
+                // Sample positions are pixel centers.
+                let dx = r_x as f32 + 0.5 - src_cx;
+                let dy = r_y as f32 + 0.5 - src_cy;
 
-                    // 3. Map Geometry Output -> Distorted Input (Reverse Geometry/Homography)
-                    // In apply_geometry: Output UV -> Matrix -> Source UV.
-                    // So we map g_u, g_v (which are pixels) to UV.
-                    let u_norm = g_u / source_width as f32;
-                    let v_norm = g_v / source_height as f32;
+                // Backwards rotation (dest -> src)
+                // src_x = x * cos - y * sin (if mapping dest to source for "Rotate by Theta")
+                // In apply_crop_rotate: src_dx = dx * cos + dy * sin. (using -angle)
+                // Here we use the precomputed cos/sin which were already for -angle.
+                let g_u = dx * cos_a + dy * sin_a + src_cx;
+                let g_v = -dx * sin_a + dy * cos_a + src_cy;
 
-                    let mut s_u = u_norm;
-                    let mut s_v = v_norm;
+                // 3. Map Geometry Output -> Distorted Input (Reverse Geometry/Homography)
+                // In apply_geometry: Output UV -> Matrix -> Source UV.
+                // So we map g_u, g_v (which are pixels) to UV.
+                let u_norm = g_u / source_width as f32;
+                let v_norm = g_v / source_height as f32;
 
-                    if let Some(matrix) = &d_matrix {
-                        // Homography
-                        let src_x_h = matrix[0] * u_norm + matrix[1] * v_norm + matrix[2];
-                        let src_y_h = matrix[3] * u_norm + matrix[4] * v_norm + matrix[5];
-                        let src_z_h = matrix[6] * u_norm + matrix[7] * v_norm + matrix[8];
+                let mut s_u = u_norm;
+                let mut s_v = v_norm;
 
-                        if src_z_h.abs() > 1e-6 {
-                            s_u = src_x_h / src_z_h;
-                            s_v = src_y_h / src_z_h;
-                        } else {
-                            s_u = src_x_h;
-                            s_v = src_y_h;
-                        }
+                if let Some(matrix) = &d_matrix {
+                    // Homography
+                    let src_x_h = matrix[0] * u_norm + matrix[1] * v_norm + matrix[2];
+                    let src_y_h = matrix[3] * u_norm + matrix[4] * v_norm + matrix[5];
+                    let src_z_h = matrix[6] * u_norm + matrix[7] * v_norm + matrix[8];
 
-                        // Handle flips in Geometry step?
-                        let flip_h = adjustments
-                            .geometry
-                            .as_ref()
-                            .is_some_and(|g| g.flip_horizontal.unwrap_or(false));
-                        let flip_v = adjustments
-                            .geometry
-                            .as_ref()
-                            .is_some_and(|g| g.flip_vertical.unwrap_or(false));
-                        if flip_h {
-                            s_u = 1.0 - s_u;
-                        }
-                        if flip_v {
-                            s_v = 1.0 - s_v;
-                        }
+                    if src_z_h.abs() > 1e-6 {
+                        s_u = src_x_h / src_z_h;
+                        s_v = src_y_h / src_z_h;
                     } else {
-                        // Even without homography, flips might be active in "Geometry" settings
-                        let flip_h = adjustments
-                            .geometry
-                            .as_ref()
-                            .is_some_and(|g| g.flip_horizontal.unwrap_or(false));
-                        let flip_v = adjustments
-                            .geometry
-                            .as_ref()
-                            .is_some_and(|g| g.flip_vertical.unwrap_or(false));
-                        if flip_h {
-                            s_u = 1.0 - s_u;
-                        }
-                        if flip_v {
-                            s_v = 1.0 - s_v;
-                        }
+                        s_u = src_x_h;
+                        s_v = src_y_h;
                     }
 
-                    // 4. Map Distorted -> Source (Reverse Lens Distortion)
-                    // apply_lens_distortion: OUTPUT UV -> Formula -> INPUT UV.
-                    let mut src_u_final = s_u;
-                    let mut src_v_final = s_v;
-
-                    if let Some(dist) = &adjustments.distortion {
-                        if dist.k1.abs() > 1e-5 || dist.k2.abs() > 1e-5 {
-                            let rel_x = s_u - 0.5;
-                            let rel_y = s_v - 0.5;
-                            let r2 = rel_x * rel_x + rel_y * rel_y;
-                            let scaling = 1.0 + dist.k1 * r2 + dist.k2 * r2 * r2;
-                            src_u_final = 0.5 + rel_x * scaling;
-                            src_v_final = 0.5 + rel_y * scaling;
-                        }
+                    // Handle flips in Geometry step?
+                    let flip_h = adjustments
+                        .geometry
+                        .as_ref()
+                        .is_some_and(|g| g.flip_horizontal.unwrap_or(false));
+                    let flip_v = adjustments
+                        .geometry
+                        .as_ref()
+                        .is_some_and(|g| g.flip_vertical.unwrap_or(false));
+                    if flip_h {
+                        s_u = 1.0 - s_u;
                     }
+                    if flip_v {
+                        s_v = 1.0 - s_v;
+                    }
+                } else {
+                    // Even without homography, flips might be active in "Geometry" settings
+                    let flip_h = adjustments
+                        .geometry
+                        .as_ref()
+                        .is_some_and(|g| g.flip_horizontal.unwrap_or(false));
+                    let flip_v = adjustments
+                        .geometry
+                        .as_ref()
+                        .is_some_and(|g| g.flip_vertical.unwrap_or(false));
+                    if flip_h {
+                        s_u = 1.0 - s_u;
+                    }
+                    if flip_v {
+                        s_v = 1.0 - s_v;
+                    }
+                }
 
-                    // 5. Sample
-                    let final_px = if !(0.0..=1.0).contains(&src_u_final)
-                        || !(0.0..=1.0).contains(&src_v_final)
-                    {
+                // 4. Map Distorted -> Source (Reverse Lens Distortion)
+                // apply_lens_distortion: OUTPUT UV -> Formula -> INPUT UV.
+                let mut src_u_final = s_u;
+                let mut src_v_final = s_v;
+
+                if let Some(dist) = &adjustments.distortion {
+                    if dist.k1.abs() > 1e-5 || dist.k2.abs() > 1e-5 {
+                        let rel_x = s_u - 0.5;
+                        let rel_y = s_v - 0.5;
+                        let r2 = rel_x * rel_x + rel_y * rel_y;
+                        let scaling = 1.0 + dist.k1 * r2 + dist.k2 * r2 * r2;
+                        src_u_final = 0.5 + rel_x * scaling;
+                        src_v_final = 0.5 + rel_y * scaling;
+                    }
+                }
+
+                // 5. Sample
+                let final_px =
+                    if !(0.0..=1.0).contains(&src_u_final) || !(0.0..=1.0).contains(&src_v_final) {
                         Rgba([0, 0, 0, 0])
                     } else {
                         sample_bicubic(
@@ -408,102 +432,108 @@ pub fn final_render_tiled(
                         )
                     };
 
-                    tile_buffer.put_pixel(tx as u32, ty as u32, final_px);
-                }
+                tile_buffer.put_pixel(tx as u32, ty as u32, final_px);
             }
+        }
 
-            // Now we have the Geometrically correct padded tile.
-            // Apply effects
+        // Now we have the Geometrically correct padded tile.
+        // Apply effects
 
-            if let Some(denoise) = &adjustments.denoise {
-                apply_denoise_in_place(&mut tile_buffer, denoise);
-            }
-            if let Some(exp) = &adjustments.exposure {
-                apply_exposure_in_place(&mut tile_buffer, exp);
-            }
-            if let Some(col) = &adjustments.color {
-                apply_color_balance_in_place(&mut tile_buffer, col);
-            }
-            if let Some(curves) = &adjustments.curves {
-                apply_curves_in_place(&mut tile_buffer, curves);
-            }
-            if let Some(hsl) = &adjustments.hsl {
-                apply_hsl_in_place(&mut tile_buffer, hsl);
-            }
-            if let Some(st) = &adjustments.split_toning {
-                apply_split_toning_in_place(&mut tile_buffer, st);
-            }
-            if let Some(dehaze) = &adjustments.dehaze {
-                apply_dehaze_in_place(&mut tile_buffer, dehaze);
-            }
-            if let Some(clarity) = &adjustments.clarity {
-                apply_clarity_in_place(&mut tile_buffer, clarity);
-            }
-            if let (Some(lut_settings), Some((lut_data, lut_size))) = (&adjustments.lut, lut_buffer)
-            {
-                apply_lut_in_place(&mut tile_buffer, lut_data, lut_size, lut_settings);
-            }
+        if let Some(denoise) = &adjustments.denoise {
+            apply_denoise_in_place(&mut tile_buffer, denoise);
+        }
+        if let Some(exp) = &adjustments.exposure {
+            apply_exposure_in_place(&mut tile_buffer, exp);
+        }
+        if let Some(col) = &adjustments.color {
+            apply_color_balance_in_place(&mut tile_buffer, col);
+        }
+        if let Some(curves) = &adjustments.curves {
+            apply_curves_in_place(&mut tile_buffer, curves);
+        }
+        if let Some(hsl) = &adjustments.hsl {
+            apply_hsl_in_place(&mut tile_buffer, hsl);
+        }
+        if let Some(st) = &adjustments.split_toning {
+            apply_split_toning_in_place(&mut tile_buffer, st);
+        }
+        if let Some(dehaze) = &adjustments.dehaze {
+            apply_dehaze_in_place(&mut tile_buffer, dehaze);
+        }
+        if let Some(clarity) = &adjustments.clarity {
+            apply_clarity_with_radius(&mut tile_buffer, clarity, clarity_radius);
+        }
+        if let (Some(lut_settings), Some((lut_data, lut_size))) = (&adjustments.lut, lut_buffer) {
+            apply_lut_in_place(&mut tile_buffer, lut_data, lut_size, lut_settings);
+        }
 
-            // Vignette needs Global coords: (pad_x, pad_y) are the global coords of the top-left of this tile.
-            if let Some(vignette) = &adjustments.vignette {
-                // Ensure we handle negative pad_x correctly?
-                // apply_vignette expects u32.
-                // We shouldn't actually start with negative pad_x in the buffer if we clamped?
-                // No, we loop tx 0..pad_w.
-                // pad_x can be negative (e.g. -128).
-                // So global_x = -128 + tx.
-                // apply_vignette_in_place takes (u32, u32).
-                // We should probably modify apply_vignette to take i32 offsets?
-                // Or just clamp inside?
-                // Actually, if we pass pad_x as i32, we can do the math inside.
-                apply_vignette_in_place(&mut tile_buffer, vignette, pad_x, pad_y, final_w, final_h);
-            }
+        // Vignette needs Global coords: (pad_x, pad_y) are the global coords of the top-left of this tile.
+        if let Some(vignette) = &adjustments.vignette {
+            // Ensure we handle negative pad_x correctly?
+            // apply_vignette expects u32.
+            // We shouldn't actually start with negative pad_x in the buffer if we clamped?
+            // No, we loop tx 0..pad_w.
+            // pad_x can be negative (e.g. -128).
+            // So global_x = -128 + tx.
+            // apply_vignette_in_place takes (u32, u32).
+            // We should probably modify apply_vignette to take i32 offsets?
+            // Or just clamp inside?
+            // Actually, if we pass pad_x as i32, we can do the math inside.
+            apply_vignette_in_place(&mut tile_buffer, vignette, pad_x, pad_y, final_w, final_h);
+        }
 
-            if let Some(sharpen) = &adjustments.sharpen {
-                apply_sharpen_in_place(&mut tile_buffer, sharpen);
-            }
+        if let Some(sharpen) = &adjustments.sharpen {
+            apply_sharpen_in_place(&mut tile_buffer, sharpen);
+        }
 
-            if let Some(grain) = &adjustments.grain {
-                // Adjust grain similarly
-                apply_grain_in_place(&mut tile_buffer, grain, pad_x as u32, pad_y as u32);
-            }
+        if let (Some(grain), Some(noise)) = (&adjustments.grain, &noise) {
+            apply_grain_noise(&mut tile_buffer, grain, noise, pad_x as u32, pad_y as u32);
+        }
 
-            // Copy valid region back to result buffer
-            // Valid region start in tile_buffer: (padding, padding)
-            // Dimensions: limit_w, limit_h
-            // Destination: (x, y)
-            for ly in 0..limit_h {
-                for lx in 0..limit_w {
-                    // Cast to u32 for get_pixel
-                    let px_u32 = lx + padding as u32;
-                    let py_u32 = ly + padding as u32;
+        tile_buffer
+    };
 
-                    let tile_px = tile_buffer.get_pixel(px_u32, py_u32);
-                    let dest_x = x + lx;
-                    let dest_y = y + ly;
-                    let di = ((dest_y * final_w + dest_x) * 4) as usize;
-                    result_buffer[di] = tile_px[0];
-                    result_buffer[di + 1] = tile_px[1];
-                    result_buffer[di + 2] = tile_px[2];
-                    result_buffer[di + 3] = tile_px[3];
-                }
+    let origins: Vec<(u32, u32)> = (0..final_h)
+        .step_by(tile_size as usize)
+        .flat_map(|y| {
+            (0..final_w)
+                .step_by(tile_size as usize)
+                .map(move |x| (x, y))
+        })
+        .collect();
+
+    let mut result = vec![0u8; final_w as usize * final_h as usize * 4];
+    let mut copy_tile = |(x, y): (u32, u32), tile: &RgbaImage| {
+        let columns = std::cmp::min(tile_size, final_w - x) as usize * 4;
+        let rows = std::cmp::min(tile_size, final_h - y) as usize;
+        let tile_stride = tile.width() as usize * 4;
+        for row in 0..rows {
+            let from = (row + padding as usize) * tile_stride + padding as usize * 4;
+            let to = ((y as usize + row) * final_w as usize + x as usize) * 4;
+            result[to..to + columns].copy_from_slice(&tile.as_raw()[from..from + columns]);
+        }
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    for origin in origins {
+        copy_tile(origin, &render_tile(origin.0, origin.1));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        // Batches bound the memory held by finished tiles.
+        for batch in origins.chunks(rayon::current_num_threads() * 4) {
+            let tiles: Vec<RgbaImage> = batch.par_iter().map(|&(x, y)| render_tile(x, y)).collect();
+            for (&origin, tile) in batch.iter().zip(&tiles) {
+                copy_tile(origin, tile);
             }
         }
     }
 
-    Ok((result_buffer, final_w, final_h))
+    Ok((result, final_w, final_h))
 }
 
 // Bicubic interpolation helper
-fn cubic_hermite(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
-    let a_val = -a / 2.0 + (3.0 * b) / 2.0 - (3.0 * c) / 2.0 + d / 2.0;
-    let b_val = a - (5.0 * b) / 2.0 + 2.0 * c - d / 2.0;
-    let c_val = -a / 2.0 + c / 2.0;
-    let d_val = b;
-
-    a_val * t * t * t + b_val * t * t + c_val * t + d_val
-}
-
 fn get_pixel_clamped(img: &RgbaImage, x: i32, y: i32) -> Rgba<u8> {
     let w = img.width() as i32;
     let h = img.height() as i32;
@@ -512,47 +542,43 @@ fn get_pixel_clamped(img: &RgbaImage, x: i32, y: i32) -> Rgba<u8> {
     *img.get_pixel(x as u32, y as u32)
 }
 
+/// Catmull-Rom weights of the four samples around fraction `t`.
+fn cubic_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        -0.5 * t3 + t2 - 0.5 * t,
+        1.5 * t3 - 2.5 * t2 + 1.0,
+        -1.5 * t3 + 2.0 * t2 + 0.5 * t,
+        0.5 * t3 - 0.5 * t2,
+    ]
+}
+
 fn sample_bicubic(img: &RgbaImage, u: f32, v: f32) -> Rgba<u8> {
-    let x = u - 0.5;
-    let y = v - 0.5;
-    let x_int = x.floor() as i32;
-    let y_int = y.floor() as i32;
-    let x_frac = x - x.floor();
-    let y_frac = y - y.floor();
+    let (x, y) = (u - 0.5, v - 0.5);
+    let (x_floor, y_floor) = (x.floor(), y.floor());
+    let weights_x = cubic_weights(x - x_floor);
+    let weights_y = cubic_weights(y - y_floor);
 
-    let mut result = [0.0; 4];
+    let (width, height) = (img.width() as i32, img.height() as i32);
+    let columns: [usize; 4] =
+        std::array::from_fn(|i| (x_floor as i32 - 1 + i as i32).clamp(0, width - 1) as usize * 4);
+    let stride = width as usize * 4;
+    let data = img.as_raw();
 
-    for c in 0..4 {
-        let mut col_values = [0.0; 4];
-        for (i, dy) in (-1..=2).enumerate() {
-            let mut row_values = [0.0; 4];
-            for (j, dx) in (-1..=2).enumerate() {
-                let px = get_pixel_clamped(img, x_int + dx, y_int + dy);
-                row_values[j] = px[c] as f32;
+    let mut result = [0.0f32; 4];
+    for (i, weight_y) in weights_y.iter().enumerate() {
+        let row_index = (y_floor as i32 - 1 + i as i32).clamp(0, height - 1) as usize;
+        let row = &data[row_index * stride..(row_index + 1) * stride];
+        for (column, weight_x) in columns.iter().zip(&weights_x) {
+            let pixel = &row[*column..*column + 4];
+            let weight = weight_x * weight_y;
+            for c in 0..4 {
+                result[c] += pixel[c] as f32 * weight;
             }
-            col_values[i] = cubic_hermite(
-                row_values[0],
-                row_values[1],
-                row_values[2],
-                row_values[3],
-                x_frac,
-            );
         }
-        result[c] = cubic_hermite(
-            col_values[0],
-            col_values[1],
-            col_values[2],
-            col_values[3],
-            y_frac,
-        );
     }
-
-    Rgba([
-        clamp_u8(result[0]),
-        clamp_u8(result[1]),
-        clamp_u8(result[2]),
-        clamp_u8(result[3]),
-    ])
+    Rgba(result.map(|value| clamp_u8(value + 0.5)))
 }
 
 fn apply_geometry(img: &RgbaImage, settings: &GeometrySettings) -> RgbaImage {
@@ -876,54 +902,56 @@ fn apply_color_balance_in_place(img: &mut RgbaImage, settings: &ColorSettings) {
     }
 }
 
+const NOISE_TILE_SIZE: usize = 1024;
+
+/// Deterministic noise that repeats every `NOISE_TILE_SIZE` pixels, so it can be
+/// generated once and shared by all tiles of an export.
+fn grain_noise(settings: &GrainSettings) -> Option<Vec<f32>> {
+    if settings.amount <= 0.0 {
+        return None;
+    }
+    let sigma = clamp(settings.amount, 0.0, 1.0) * 25.0;
+    let normal = Normal::new(0.0, sigma).ok()?;
+    let mut rng = ChaCha8Rng::seed_from_u64(settings.seed.unwrap_or(42));
+    Some(
+        (0..NOISE_TILE_SIZE * NOISE_TILE_SIZE)
+            .map(|_| normal.sample(&mut rng))
+            .collect(),
+    )
+}
+
 pub(crate) fn apply_grain_in_place(
     img: &mut RgbaImage,
     settings: &GrainSettings,
     offset_x: u32,
     offset_y: u32,
 ) {
-    if settings.amount <= 0.0 {
-        return;
+    if let Some(noise) = grain_noise(settings) {
+        apply_grain_noise(img, settings, &noise, offset_x, offset_y);
     }
+}
 
+fn apply_grain_noise(
+    img: &mut RgbaImage,
+    settings: &GrainSettings,
+    noise_tile: &[f32],
+    offset_x: u32,
+    offset_y: u32,
+) {
     let scale = match settings.size.as_str() {
         "medium" => 2,
         "coarse" => 4,
         _ => 1,
     };
-
-    let (width, height) = img.dimensions(); // Local dimensions
-
-    let sigma = clamp(settings.amount, 0.0, 1.0) * 25.0;
-
-    // Deterministic RNG setup
-    let seed = settings.seed.unwrap_or(42);
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
-
-    // Generate a tileable noise texture effectively
-    // To ensure consistency across tiles, we can't just generate a buffer of 'width/height'.
-    // We should treat the noise as a repeating texture or hash-based.
-    // Hash-based is expensive. Repeating a large buffer (e.g. 1024x1024) is a good compromise.
-    // 1024x1024 is enough to hide repetition for grain.
-    const NOISE_TILE_SIZE: usize = 1024;
-    let mut noise_tile = vec![0.0f32; NOISE_TILE_SIZE * NOISE_TILE_SIZE];
-
-    let normal = match Normal::new(0.0, sigma) {
-        Ok(n) => n,
-        Err(_) => return,
-    };
-
-    for x in noise_tile.iter_mut() {
-        *x = normal.sample(&mut rng);
-    }
+    let (width, height) = img.dimensions();
 
     // Apply noise
     for y in 0..height {
-        let global_y = offset_y + y;
+        let global_y = offset_y.wrapping_add(y);
         let ny = global_y / scale;
 
         for x in 0..width {
-            let global_x = offset_x + x;
+            let global_x = offset_x.wrapping_add(x);
             let nx = global_x / scale;
 
             // Sample from tile
@@ -2272,13 +2300,19 @@ pub(crate) fn apply_clarity_in_place(img: &mut RgbaImage, settings: &ClaritySett
         return;
     }
 
-    let (width, height) = img.dimensions();
-    // Large radius for local contrast
-    let radius = (width.min(height) as f32 / 64.0).clamp(8.0, 100.0);
+    let radius = clarity_radius(img.width(), img.height());
+    apply_clarity_with_radius(img, settings, radius);
+}
 
+/// Local contrast radius for a frame. It depends on the whole frame, never on a tile.
+fn clarity_radius(width: u32, height: u32) -> u32 {
+    (width.min(height) as f32 / 64.0).clamp(8.0, 100.0) as u32
+}
+
+fn apply_clarity_with_radius(img: &mut RgbaImage, settings: &ClaritySettings, radius: u32) {
     // Use fast box blur approximation (1 pass is often enough for clarity effect,
     // but 3 passes is smoother. Let's do 2 passes for speed/quality balance)
-    let blurred = fast_box_blur(img, radius as u32);
+    let blurred = fast_box_blur(img, radius);
     // let blurred = fast_box_blur(&blurred, radius as u32); // Second pass if needed
 
     for (x, y, pixel) in img.enumerate_pixels_mut() {
@@ -3117,5 +3151,100 @@ mod tests {
         assert!(px[0] < 200);
         assert!(px[1] < 200);
         assert!(px[2] < 210);
+    }
+
+    fn gradient(width: u32, height: u32) -> Vec<u8> {
+        (0..height)
+            .flat_map(|y| {
+                (0..width).flat_map(move |x| {
+                    [
+                        (x * 7 % 256) as u8,
+                        (y * 5 % 256) as u8,
+                        ((x + y) % 256) as u8,
+                        255,
+                    ]
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tiled_render_without_adjustments_is_lossless() {
+        let data = gradient(700, 530);
+        let (out, w, h) =
+            final_render_tiled(&data, 700, 530, &QuickFixAdjustments::default(), None).unwrap();
+        assert_eq!((w, h), (700, 530));
+        assert!(out == data);
+    }
+
+    #[test]
+    fn tiled_render_matches_the_preview() {
+        let data = gradient(700, 530);
+        let adjustments = QuickFixAdjustments {
+            crop: Some(CropSettings {
+                aspect_ratio: Some(1.0),
+                ..Default::default()
+            }),
+            exposure: Some(ExposureSettings {
+                exposure: Some(0.4),
+                contrast: Some(1.1),
+                ..Default::default()
+            }),
+            grain: Some(GrainSettings {
+                amount: 0.3,
+                size: "medium".into(),
+                seed: Some(7),
+            }),
+            ..Default::default()
+        };
+        let (tiled, w, h) = final_render_tiled(&data, 700, 530, &adjustments, None).unwrap();
+        let (preview, pw, ph, _) =
+            process_frame_internal(&mut data.clone(), 700, 530, &adjustments, None).unwrap();
+        assert_eq!((w, h), (530, 530));
+        assert_eq!((w, h), (pw, ph));
+        assert!(tiled == preview);
+    }
+
+    #[test]
+    fn tiled_neighbourhood_effects_have_no_seams() {
+        let data = gradient(700, 530);
+        let adjustments = QuickFixAdjustments {
+            clarity: Some(ClaritySettings { amount: 0.6 }),
+            sharpen: Some(SharpenSettings {
+                amount: 0.5,
+                radius: 1.5,
+                threshold: 0.0,
+            }),
+            ..Default::default()
+        };
+        let (tiled, _, _) = final_render_tiled(&data, 700, 530, &adjustments, None).unwrap();
+        let (preview, _, _, _) =
+            process_frame_internal(&mut data.clone(), 700, 530, &adjustments, None).unwrap();
+        let worst = tiled
+            .iter()
+            .zip(&preview)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max();
+        assert!(worst <= Some(1), "{worst:?}");
+    }
+
+    #[test]
+    fn tiled_flip_keeps_pixels_aligned() {
+        let data = gradient(600, 40);
+        let adjustments = QuickFixAdjustments {
+            geometry: Some(GeometrySettings {
+                flip_horizontal: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (out, _, _) = final_render_tiled(&data, 600, 40, &adjustments, None).unwrap();
+        for x in 0..600usize {
+            let mirrored = 599 - x;
+            assert!(
+                (out[x * 4] as i32 - data[mirrored * 4] as i32).abs() <= 1,
+                "x={x}"
+            );
+        }
     }
 }

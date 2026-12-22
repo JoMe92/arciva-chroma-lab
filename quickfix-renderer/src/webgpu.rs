@@ -404,7 +404,7 @@ impl Renderer for WebGpuRenderer {
         height: u32,
         settings: &QuickFixAdjustments,
         _source_id: Option<&str>,
-    ) -> Result<(Vec<u8>, Vec<u32>), RendererError> {
+    ) -> Result<crate::renderer::RenderedFrame, RendererError> {
         self.ensure_initialized().await?;
         let device = self.device.as_ref().unwrap();
         let queue = self.queue.as_ref().unwrap();
@@ -890,7 +890,12 @@ impl Renderer for WebGpuRenderer {
         output_buffer.unmap();
 
         let histogram = crate::operations::compute_histogram(&data);
-        Ok((data, histogram))
+        Ok(crate::renderer::RenderedFrame {
+            data,
+            width,
+            height,
+            histogram,
+        })
     }
 
     async fn render_to_canvas(

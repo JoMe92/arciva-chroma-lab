@@ -814,7 +814,7 @@ impl Renderer for WebGlRenderer {
         height: u32,
         settings: &QuickFixAdjustments,
         _source_id: Option<&str>,
-    ) -> Result<(Vec<u8>, Vec<u32>), RendererError> {
+    ) -> Result<crate::renderer::RenderedFrame, RendererError> {
         self.ensure_initialized(None)?;
 
         // Resize canvas if needed
@@ -841,7 +841,12 @@ impl Renderer for WebGlRenderer {
             );
 
             let histogram = crate::operations::compute_histogram(&pixels);
-            Ok((pixels, histogram))
+            Ok(crate::renderer::RenderedFrame {
+                data: pixels,
+                width,
+                height,
+                histogram,
+            })
         }
     }
 

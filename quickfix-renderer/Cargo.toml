@@ -26,15 +26,21 @@ rand = "0.8.8"
 rand_chacha = "0.3"
 rand_distr = "0.4"
 getrandom = { version = "0.2", features = ["js"] }
-wgpu = { version = "0.19", default-features = false, features = ["webgl", "wgsl"] }
-futures = "0.3"
-glow = "0.13"
 wasm-bindgen-futures = "0.4"
 bytemuck = { version = "1.14", features = ["derive"] }
 js-sys = "0.3"
 thiserror = "1.0"
 async-trait = "0.1"
 roxmltree = "0.21.1"
+
+# GPU backends only exist in the browser build.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+futures = "0.3"
+wgpu = { version = "0.19", default-features = false, features = ["webgl", "wgsl"] }
+glow = "0.13"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = "1.10"
 
 [dependencies.web-sys]
 version = "0.3"
@@ -51,4 +57,5 @@ features = [
 ]
 
 [dev-dependencies]
+futures = "0.3"
 serde_json = "1.0.157"
