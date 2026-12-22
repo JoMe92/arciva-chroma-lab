@@ -69,30 +69,151 @@ pub fn process_frame_internal(
     adjustments: &QuickFixAdjustments,
     lut_buffer: Option<(&[f32], u32)>,
 ) -> Result<(Vec<u8>, u32, u32, Vec<u32>), String> {
-    // Convert raw bytes to ImageBuffer
-    let mut img: RgbaImage =
+    let source =
         ImageBuffer::from_raw(width, height, data.to_vec()).ok_or("Invalid buffer size")?;
-
-    // 0. Lens Distortion
-    if let Some(distortion) = &adjustments.distortion {
-        img = apply_lens_distortion(&img, distortion);
-    }
-
-    // 1. Geometry
-    if let Some(geo) = &adjustments.geometry {
-        img = apply_geometry(&img, geo);
-    }
-
-    // 2. Crop/Rotate
-    if let Some(crop) = &adjustments.crop {
-        img = apply_crop_rotate(&img, crop);
-    }
-
-    // 3. Denoise
+    let mut img = match has_geometry(adjustments) {
+        true => apply_geometry_steps(&source, adjustments),
+        false => source,
+    };
     if let Some(denoise) = &adjustments.denoise {
         apply_denoise_in_place(&mut img, denoise);
     }
+    Ok(finish_frame(img, adjustments, lut_buffer))
+}
 
+fn has_geometry(adjustments: &QuickFixAdjustments) -> bool {
+    adjustments.distortion.is_some() || adjustments.geometry.is_some() || adjustments.crop.is_some()
+}
+
+/// Steps 0 to 2: lens distortion, perspective, rotation and crop.
+fn apply_geometry_steps(source: &RgbaImage, adjustments: &QuickFixAdjustments) -> RgbaImage {
+    let mut img: Option<RgbaImage> = None;
+    if let Some(distortion) = &adjustments.distortion {
+        img = Some(apply_lens_distortion(source, distortion));
+    }
+    if let Some(geometry) = &adjustments.geometry {
+        img = Some(apply_geometry(img.as_ref().unwrap_or(source), geometry));
+    }
+    if let Some(crop) = &adjustments.crop {
+        img = Some(apply_crop_rotate(img.as_ref().unwrap_or(source), crop));
+    }
+    img.unwrap_or_else(|| source.clone())
+}
+
+/// Renders previews and keeps the slow first steps of the last ones.
+///
+/// Rotating and denoising a photo takes far longer than most other steps, and their
+/// result stays the same while a user changes, for example, the exposure.
+#[derive(Default)]
+pub struct PreviewPipeline {
+    /// The most recently used image is the last one.
+    kept: Vec<(StepKey, RgbaImage)>,
+}
+
+/// Identifies the photo and all settings that led to an image.
+#[derive(Clone, PartialEq)]
+struct StepKey {
+    width: u32,
+    height: u32,
+    checksum: [u64; 2],
+    settings: String,
+}
+
+impl PreviewPipeline {
+    /// Two steps for each of two sizes of a photo.
+    const KEPT_IMAGES: usize = 4;
+
+    pub fn process(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        adjustments: &QuickFixAdjustments,
+        lut_buffer: Option<(&[f32], u32)>,
+    ) -> Result<(Vec<u8>, u32, u32, Vec<u32>), String> {
+        if !has_geometry(adjustments) && adjustments.denoise.is_none() {
+            return process_frame_internal(data, width, height, adjustments, lut_buffer);
+        }
+        if data.len() != width as usize * height as usize * 4 {
+            return Err("Invalid buffer size".to_string());
+        }
+
+        let geometry = StepKey {
+            width,
+            height,
+            checksum: checksum(data),
+            settings: format!(
+                "{:?}{:?}{:?}",
+                adjustments.distortion, adjustments.geometry, adjustments.crop
+            ),
+        };
+        let mut result = geometry.clone();
+        if let Some(denoise) = &adjustments.denoise {
+            result.settings += &format!("{denoise:?}");
+        }
+
+        let img = match self.find(&result) {
+            Some(img) => img,
+            None => {
+                let mut img = match self.find(&geometry) {
+                    Some(img) => img,
+                    None => {
+                        let source = ImageBuffer::from_raw(width, height, data.to_vec())
+                            .ok_or("Invalid buffer size")?;
+                        if has_geometry(adjustments) {
+                            let img = apply_geometry_steps(&source, adjustments);
+                            self.keep(geometry, &img);
+                            img
+                        } else {
+                            source
+                        }
+                    }
+                };
+                if let Some(denoise) = &adjustments.denoise {
+                    apply_denoise_in_place(&mut img, denoise);
+                    self.keep(result, &img);
+                }
+                img
+            }
+        };
+        Ok(finish_frame(img, adjustments, lut_buffer))
+    }
+
+    fn find(&mut self, key: &StepKey) -> Option<RgbaImage> {
+        let index = self.kept.iter().position(|(kept, _)| kept == key)?;
+        let entry = self.kept.remove(index);
+        let img = entry.1.clone();
+        self.kept.push(entry);
+        Some(img)
+    }
+
+    fn keep(&mut self, key: StepKey, img: &RgbaImage) {
+        if self.kept.len() == Self::KEPT_IMAGES {
+            self.kept.remove(0);
+        }
+        self.kept.push((key, img.clone()));
+    }
+}
+
+/// Tells photos of the same size apart. Two independent sums make a mix-up unlikely.
+fn checksum(data: &[u8]) -> [u64; 2] {
+    let mut sums = [0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15];
+    for chunk in data.chunks(8) {
+        let mut bytes = [0u8; 8];
+        bytes[..chunk.len()].copy_from_slice(chunk);
+        let value = u64::from_le_bytes(bytes);
+        sums[0] = (sums[0] ^ value).wrapping_mul(0x0000_0100_0000_01b3);
+        sums[1] = (sums[1].rotate_left(23) ^ value).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    }
+    sums
+}
+
+/// Steps 4 to 9, which run for every change.
+fn finish_frame(
+    mut img: RgbaImage,
+    adjustments: &QuickFixAdjustments,
+    lut_buffer: Option<(&[f32], u32)>,
+) -> (Vec<u8>, u32, u32, Vec<u32>) {
     // 4. - 6. Exposure, color and curves
     if let Some(tone) = ToneTables::new(adjustments) {
         tone.apply(&mut img);
@@ -143,7 +264,7 @@ pub fn process_frame_internal(
 
     let raw = img.into_raw();
     let histogram = compute_histogram(&raw);
-    Ok((raw, w, h, histogram))
+    (raw, w, h, histogram)
 }
 
 pub fn final_render_tiled(
@@ -874,13 +995,11 @@ fn apply_grain_noise(
 /// Edge-preserving luminance smoothing and Gaussian chroma smoothing over a 5x5 window.
 ///
 /// The colour conversion runs once per pixel instead of once per neighbour, the range weight
-/// comes from a table, and the chroma Gaussian is split into a horizontal and a vertical pass.
+/// is an approximation without a call to `exp`, and the chroma Gaussian is split into a horizontal and a vertical pass.
 pub(crate) fn apply_denoise_in_place(img: &mut RgbaImage, settings: &DenoiseSettings) {
     const RADIUS: usize = 2;
     const SIZE: usize = 2 * RADIUS + 1;
     const SIGMA_S: f32 = 2.0;
-    /// Table entries per luminance step (0..=255).
-    const RANGE_STEPS: f32 = 8.0;
 
     let smooth_luminance = settings.luminance > 0.0;
     let smooth_color = settings.color > 0.0;
@@ -915,51 +1034,71 @@ pub(crate) fn apply_denoise_in_place(img: &mut RgbaImage, settings: &DenoiseSett
         }
     }
 
-    let range_table: Vec<f32> = if smooth_luminance {
-        let sigma_r = 0.4 * settings.luminance.max(0.001) * 255.0;
-        (0..=(255.0 * RANGE_STEPS) as usize + 1)
-            .map(|i| {
-                let diff = i as f32 / RANGE_STEPS;
-                (-(diff * diff) / (2.0 * sigma_r * sigma_r)).exp()
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
     if smooth_color {
         gaussian_5tap(&mut chroma_u, stride, rows, &spatial);
         gaussian_5tap(&mut chroma_v, stride, rows, &spatial);
     }
 
+    let sigma_r = 0.4 * settings.luminance.max(0.001) * 255.0;
+    let falloff = 1.0 / (2.0 * sigma_r * sigma_r);
+    let mut sums = vec![0.0f32; width];
+    let mut totals = vec![0.0f32; width];
     let buffer: &mut [u8] = img;
     for (y, out_row) in buffer.chunks_exact_mut(width * 4).enumerate() {
-        for (x, px) in out_row.chunks_exact_mut(4).enumerate() {
-            let center = (y + RADIUS) * stride + x + RADIUS;
-            let mut out_y = luma[center];
-            if smooth_luminance {
-                let center_y = out_y;
-                let mut sum = 0.0;
-                let mut total = 0.0;
-                for (j, weight_y) in spatial.iter().enumerate() {
-                    let line = &luma[(y + j) * stride + x..][..SIZE];
-                    for (value, weight_x) in line.iter().zip(&spatial) {
-                        let step = ((value - center_y).abs() * RANGE_STEPS + 0.5) as usize;
-                        let range = range_table[step.min(range_table.len() - 1)];
-                        let weight = weight_y * weight_x * range;
-                        sum += value * weight;
-                        total += weight;
+        let start = (y + RADIUS) * stride + RADIUS;
+        let centers = &luma[start..][..width];
+        if smooth_luminance {
+            // One neighbour of a whole row at a time, which suits SIMD.
+            // The centre pixel always has weight 1.
+            sums.copy_from_slice(centers);
+            totals.fill(1.0);
+            for (j, weight_y) in spatial.iter().enumerate() {
+                for (i, weight_x) in spatial.iter().enumerate() {
+                    if i == RADIUS && j == RADIUS {
+                        continue;
+                    }
+                    let neighbours = &luma[(y + j) * stride + i..][..width];
+                    let spatial_weight = weight_y * weight_x;
+                    for (((sum, total), value), center) in sums
+                        .iter_mut()
+                        .zip(&mut totals)
+                        .zip(neighbours)
+                        .zip(centers)
+                    {
+                        let diff = value - center;
+                        let weight = spatial_weight * exp_minus(diff * diff * falloff);
+                        *sum += value * weight;
+                        *total += weight;
                     }
                 }
-                // The centre pixel always has weight 1.
-                out_y = sum / total;
             }
-            let rgb = yuv_to_rgb([out_y, chroma_u[center], chroma_v[center]]);
+        }
+
+        let us = &chroma_u[start..][..width];
+        let vs = &chroma_v[start..][..width];
+        for (x, px) in out_row.chunks_exact_mut(4).enumerate() {
+            let out_y = if smooth_luminance {
+                sums[x] / totals[x]
+            } else {
+                centers[x]
+            };
+            let rgb = yuv_to_rgb([out_y, us[x], vs[x]]);
             px[0] = clamp_u8(rgb[0]);
             px[1] = clamp_u8(rgb[1]);
             px[2] = clamp_u8(rgb[2]);
         }
     }
+}
+
+/// `exp(-x)` for `x >= 0` as `(1 - x / 256)^256`. Only multiplications, so loops
+/// can use SIMD, and close enough for weights.
+#[inline(always)]
+fn exp_minus(x: f32) -> f32 {
+    let mut value = fmax(1.0 - x * (1.0 / 256.0), 0.0);
+    for _ in 0..8 {
+        value *= value;
+    }
+    value
 }
 
 /// Separable 5-tap filter. The outer two rows and columns are borders and are only read.
@@ -2600,5 +2739,30 @@ mod tests {
         let other = unit_noise(2);
         assert_ne!(first, other);
         assert_eq!(first, unit_noise(1));
+    }
+
+    #[test]
+    fn kept_steps_do_not_change_the_result() {
+        let (first, mut second) = (gradient(90, 60), gradient(90, 60));
+        second[1000] ^= 1;
+        let mut pipeline = PreviewPipeline::default();
+        for json in [
+            r#"{"crop":{"rotation":4.0},"exposure":{"exposure":0.3}}"#,
+            r#"{"crop":{"rotation":4.0},"exposure":{"exposure":0.6}}"#,
+            r#"{"crop":{"rotation":4.0},"denoise":{"luminance":0.5,"color":0.2}}"#,
+            r#"{"denoise":{"luminance":0.5,"color":0.2}}"#,
+            r#"{"denoise":{"luminance":0.4,"color":0.2},"grain":{"amount":0.2,"size":"fine"}}"#,
+            r#"{"crop":{"rotation":5.0},"geometry":{"vertical":0.2}}"#,
+            r#"{"exposure":{"exposure":0.6}}"#,
+            r#"{"crop":{"rotation":4.0},"exposure":{"exposure":0.3}}"#,
+        ] {
+            let adjustments: QuickFixAdjustments = serde_json::from_str(json).unwrap();
+            for data in [&first, &second, &first] {
+                let kept = pipeline.process(data, 90, 60, &adjustments, None).unwrap();
+                let plain = process_frame_internal(data, 90, 60, &adjustments, None).unwrap();
+                assert_eq!(kept, plain, "{json}");
+            }
+            assert!(pipeline.kept.len() <= PreviewPipeline::KEPT_IMAGES);
+        }
     }
 }

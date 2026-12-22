@@ -439,6 +439,7 @@ pub fn process_frame_sync(
 struct CpuRenderer {
     luts: std::collections::HashMap<String, (Vec<f32>, u32)>,
     active_lut: Option<String>,
+    pipeline: operations::PreviewPipeline,
 }
 
 #[async_trait::async_trait(?Send)]
@@ -481,9 +482,10 @@ impl Renderer for CpuRenderer {
             .and_then(|id| self.luts.get(id))
             .map(|(d, s)| (d.as_slice(), *s));
 
-        let (data, width, height, histogram) =
-            operations::process_frame_internal(data, width, height, settings, lut_ref)
-                .map_err(RendererError::RenderFailed)?;
+        let (data, width, height, histogram) = self
+            .pipeline
+            .process(data, width, height, settings, lut_ref)
+            .map_err(RendererError::RenderFailed)?;
         Ok(RenderedFrame {
             data,
             width,
@@ -504,9 +506,10 @@ impl Renderer for CpuRenderer {
             if let Some(id) = &lut_settings.external_id {
                 let lut_ref = self.luts.get(id).map(|(d, s)| (d.as_slice(), *s));
 
-                let (res, w, h, _) =
-                    operations::process_frame_internal(data, width, height, settings, lut_ref)
-                        .map_err(RendererError::RenderFailed)?;
+                let (res, w, h, _) = self
+                    .pipeline
+                    .process(data, width, height, settings, lut_ref)
+                    .map_err(RendererError::RenderFailed)?;
                 // Copy canvas stuff...
                 if canvas.width() != w || canvas.height() != h {
                     canvas.set_width(w);
@@ -542,9 +545,10 @@ impl Renderer for CpuRenderer {
             .and_then(|id| self.luts.get(id))
             .map(|(d, s)| (d.as_slice(), *s));
 
-        let (res, w, h, _) =
-            operations::process_frame_internal(data, width, height, settings, lut_ref)
-                .map_err(RendererError::RenderFailed)?;
+        let (res, w, h, _) = self
+            .pipeline
+            .process(data, width, height, settings, lut_ref)
+            .map_err(RendererError::RenderFailed)?;
 
         if canvas.width() != w || canvas.height() != h {
             canvas.set_width(w);
@@ -626,6 +630,7 @@ impl QuickFixRenderer {
                 renderer: Box::new(CpuRenderer {
                     luts: std::collections::HashMap::new(),
                     active_lut: None,
+                    pipeline: Default::default(),
                 }),
                 backend_name: "cpu".to_string(),
                 lut_cache: None,
@@ -974,6 +979,7 @@ mod tests {
         let mut renderer = CpuRenderer {
             luts: std::collections::HashMap::new(),
             active_lut: None,
+            pipeline: Default::default(),
         };
 
         // LUT A: Red tint (R=1.0, G=0.0, B=0.0)
