@@ -4,7 +4,7 @@ import { RendererOptions, QuickFixAdjustments } from '../pkg/quickfix_renderer';
  * Messages sent from the Main Thread (Client) to the Worker.
  */
 export type WorkerMessage =
-    | { type: 'INIT'; payload: { rendererOptions: RendererOptions } }
+    | { type: 'INIT'; payload: { rendererOptions: Partial<RendererOptions> } }
     | { type: 'SET_IMAGE'; payload: { imageData: ImageBitmap | ArrayBuffer; width: number; height: number } }
     | { type: 'RENDER'; payload: { imageData?: ImageBitmap | ArrayBuffer; width: number; height: number; adjustments: QuickFixAdjustments; requestId: number; sourceId?: string } }
     | { type: 'FINAL_RENDER'; payload: { imageData?: ImageBitmap | ArrayBuffer; width: number; height: number; adjustments: QuickFixAdjustments; requestId: number } }

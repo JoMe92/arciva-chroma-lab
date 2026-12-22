@@ -72,7 +72,7 @@ export class QuickFixClient {
      * Initializes the WASM backend in the worker.
      * @param options - Configuration options for the renderer.
      */
-    async init(options: RendererOptions): Promise<void> {
+    async init(options: Partial<RendererOptions> = {}): Promise<void> {
         return new Promise((resolve, reject) => {
             this.initResolver = resolve;
             this.initRejecter = reject;
