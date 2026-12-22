@@ -43,7 +43,7 @@ import workerUrl from 'quickfix-renderer/pkg/worker.js?url'; // Vite syntax
 const client = new QuickFixClient(workerUrl);
 
 // 2. Initialize WASM & Backend
-await client.init({ backend: 'auto' });
+await client.init({ preferredBackend: 'auto' });
 
 // 3. Set Source Image (Stateful Mode)
 // Transfers ownership of the buffer to the worker for efficiency

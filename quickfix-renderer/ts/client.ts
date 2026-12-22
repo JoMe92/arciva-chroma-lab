@@ -1,5 +1,5 @@
-import { WorkerMessage, WorkerResponse } from './protocol';
-import { RendererOptions, QuickFixAdjustments } from '../pkg/quickfix_renderer';
+import { InitOptions, WorkerMessage, WorkerResponse } from './protocol';
+import { QuickFixAdjustments } from '../pkg/quickfix_renderer';
 
 /**
  * Client-side wrapper for the Quick Fix Web Worker.
@@ -72,7 +72,7 @@ export class QuickFixClient {
      * Initializes the WASM backend in the worker.
      * @param options - Configuration options for the renderer.
      */
-    async init(options: Partial<RendererOptions> = {}): Promise<void> {
+    async init(options: InitOptions = {}): Promise<void> {
         return new Promise((resolve, reject) => {
             this.initResolver = resolve;
             this.initRejecter = reject;

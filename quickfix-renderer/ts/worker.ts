@@ -39,7 +39,7 @@ ctx.onmessage = async (e: MessageEvent<WorkerMessage>) => {
                 const { rendererOptions } = msg.payload;
 
                 // Reconstruct options from payload
-                const preferredBackend = rendererOptions?.preferredBackend;
+                const preferredBackend = rendererOptions?.preferredBackend ?? rendererOptions?.backend;
                 const options = new RendererOptions(
                     !preferredBackend || preferredBackend === 'auto' ? undefined : preferredBackend,
                     rendererOptions?.maxPreviewSize
