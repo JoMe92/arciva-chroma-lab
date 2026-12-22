@@ -1,6 +1,6 @@
 # Quick Fix Renderer API Reference
 
-This document describes the TypeScript API for the `quickfix-renderer` package. This package provides a high-performance image processing pipeline using Rust and WebAssembly, capable of running on WebGPU, WebGL2, or CPU.
+This document describes the TypeScript API for the `quickfix-renderer` package. This package provides a high-performance image processing pipeline using Rust and WebAssembly, running on the CPU. Experimental WebGPU and WebGL2 backends exist behind Cargo features and are not part of the npm package.
 
 ## Installation
 
@@ -94,8 +94,8 @@ class RendererOptions {
 }
 ```
 
-- **preferredBackend**: Hints which backend to try first. If the preferred backend is not available, it will fall back to others unless forced (implementation detail: currently falls back gracefully).
-  - Example: `new RendererOptions("webgpu")`
+- **preferredBackend**: Hints which backend to try first. Leave it empty to use the best backend in the build. `init` fails if the named backend is not part of the build or cannot start.
+  - Example: `new RendererOptions("cpu")`
 
 ---
 

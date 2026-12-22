@@ -8,9 +8,9 @@ pub mod lut_parser;
 pub mod operations;
 pub mod renderer;
 pub mod shaders;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "webgl2"))]
 pub mod webgl;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
 pub mod webgpu;
 
 use api_types::{ProcessOptions, RendererOptions};
@@ -163,7 +163,7 @@ pub struct SplitToningSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct HslSettings {
     pub red: HslRangeSettings,
     pub orange: HslRangeSettings,
@@ -600,8 +600,8 @@ impl QuickFixRenderer {
 
         let force = options.preferred_backend.as_deref();
 
-        // 1. Try WebGPU (WASM only)
-        #[cfg(target_arch = "wasm32")]
+        // 1. Try WebGPU
+        #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
         if force.is_none() || force == Some("webgpu") {
             let mut renderer = webgpu::WebGpuRenderer::new();
             if renderer.init().await.is_ok() {
@@ -615,8 +615,8 @@ impl QuickFixRenderer {
             }
         }
 
-        // 2. Try WebGL2 (WASM only)
-        #[cfg(target_arch = "wasm32")]
+        // 2. Try WebGL2
+        #[cfg(all(target_arch = "wasm32", feature = "webgl2"))]
         if force.is_none() || force == Some("webgl2") {
             let mut renderer = webgl::WebGlRenderer::new();
             if renderer.init().await.is_ok() {
@@ -631,7 +631,6 @@ impl QuickFixRenderer {
         }
 
         // 3. Fallback to CPU
-        // 3. Fallback to CPU
         if force.is_none() || force == Some("cpu") {
             return Ok(QuickFixRenderer {
                 renderer: Box::new(CpuRenderer {
@@ -643,14 +642,9 @@ impl QuickFixRenderer {
             });
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        if force == Some("webgpu") || force == Some("webgl2") {
-            return Err(JsValue::from_str(
-                "WebGPU/WebGL2 not supported on this platform",
-            ));
-        }
-
-        Err(JsValue::from_str("No suitable backend found"))
+        Err(JsValue::from_str(
+            "The requested backend is not part of this build",
+        ))
     }
 
     #[wasm_bindgen(getter)]

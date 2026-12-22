@@ -48,8 +48,8 @@ self.onmessage = async (e) => {
 
     if (type === 'INIT') {
         await init();
-        // Force WebGPU if desired, or let it auto-select
-        renderer = await QuickFixRenderer.init(new RendererOptions("webgpu"));
+        // Name a backend, or leave it empty to auto-select
+        renderer = await QuickFixRenderer.init(new RendererOptions("cpu"));
         self.postMessage({ type: 'INIT_DONE', backend: renderer.backend });
     } 
     else if (type === 'PROCESS') {

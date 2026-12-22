@@ -17,13 +17,13 @@ graph TD
     subgraph "Web Worker"
         Worker[Worker Script]
         WASM[WASM Renderer]
-        GPU[WebGPU / WebGL2]
+        CPU[CPU Backend]
     end
 
     UI -->|User Input| Client
     Client -->|"RENDER(settings)"| Worker
     Worker -->|Calls| WASM
-    WASM -->|Draws to| GPU
+    WASM -->|Renders with| CPU
     WASM -->|Returns Buffer| Worker
     Worker -->|"FRAME_READY(bitmap)"| Client
     Client -->|Updates| Canvas

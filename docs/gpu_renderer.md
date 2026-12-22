@@ -2,6 +2,8 @@
 
 This document describes the implementation of the GPU-accelerated rendering pipeline for Quick Fix image adjustments.
 
+> The GPU backends are experimental. They are built only with the `webgpu` and `webgl2` Cargo features and are not part of the npm package, which renders on the CPU.
+
 ## Overview
 
 The goal was to implement a high-performance, client-side rendering pipeline that matches the visual output of the existing Python/Pillow backend. The system prioritizes **WebGPU** for maximum performance, falls back to **WebGL2** for broad compatibility, and includes a **CPU** fallback for reference and legacy support.
