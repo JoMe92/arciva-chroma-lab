@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.3.1...v0.4.0) (2026-12-22)
+
+
+### Features
+
+* fast native exports that match the preview ([#75](https://github.com/JoMe92/arciva-chroma-lab/issues/75)) ([115c7a0](https://github.com/JoMe92/arciva-chroma-lab/commit/115c7a02dd1774f306f2b6fea16c54dc81dd9ac9))
+
 ## [0.3.1](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.3.0...v0.3.1) (2026-12-22)
 
 
