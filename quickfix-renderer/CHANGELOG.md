@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.3](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.4.2...v0.4.3) (2026-12-22)
+
+
+### Performance Improvements
+
+* calculate hsl, vignette, dehaze and split toning in blocks ([#81](https://github.com/JoMe92/arciva-chroma-lab/issues/81)) ([d2da1ac](https://github.com/JoMe92/arciva-chroma-lab/commit/d2da1ac97ecb870728761a88759130bd57aca35a))
+
 ## [0.4.2](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.4.1...v0.4.2) (2026-12-22)
 
 
