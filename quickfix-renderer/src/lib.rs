@@ -469,9 +469,6 @@ impl Renderer for CpuRenderer {
         settings: &QuickFixAdjustments,
         _source_id: Option<&str>,
     ) -> Result<RenderedFrame, RendererError> {
-        // We need to copy data because process_frame_internal takes &mut [u8]
-        let mut data_vec = data.to_vec();
-
         // Pass LUT data if available
         // First check settings for ID
         let lut_id = settings
@@ -485,7 +482,7 @@ impl Renderer for CpuRenderer {
             .map(|(d, s)| (d.as_slice(), *s));
 
         let (data, width, height, histogram) =
-            operations::process_frame_internal(&mut data_vec, width, height, settings, lut_ref)
+            operations::process_frame_internal(data, width, height, settings, lut_ref)
                 .map_err(RendererError::RenderFailed)?;
         Ok(RenderedFrame {
             data,
@@ -503,20 +500,13 @@ impl Renderer for CpuRenderer {
         canvas: &web_sys::HtmlCanvasElement,
         _source_id: Option<&str>,
     ) -> Result<(), RendererError> {
-        let mut data_vec = data.to_vec();
-
         if let Some(lut_settings) = &settings.lut {
             if let Some(id) = &lut_settings.external_id {
                 let lut_ref = self.luts.get(id).map(|(d, s)| (d.as_slice(), *s));
 
-                let (res, w, h, _) = operations::process_frame_internal(
-                    &mut data_vec,
-                    width,
-                    height,
-                    settings,
-                    lut_ref,
-                )
-                .map_err(RendererError::RenderFailed)?;
+                let (res, w, h, _) =
+                    operations::process_frame_internal(data, width, height, settings, lut_ref)
+                        .map_err(RendererError::RenderFailed)?;
                 // Copy canvas stuff...
                 if canvas.width() != w || canvas.height() != h {
                     canvas.set_width(w);
@@ -553,7 +543,7 @@ impl Renderer for CpuRenderer {
             .map(|(d, s)| (d.as_slice(), *s));
 
         let (res, w, h, _) =
-            operations::process_frame_internal(&mut data_vec, width, height, settings, lut_ref)
+            operations::process_frame_internal(data, width, height, settings, lut_ref)
                 .map_err(RendererError::RenderFailed)?;
 
         if canvas.width() != w || canvas.height() != h {
@@ -848,8 +838,8 @@ mod tests {
     fn test_deterministic_grain() {
         let width = 100;
         let height = 100;
-        let mut data1 = vec![128u8; (width * height * 4) as usize];
-        let mut data2 = vec![128u8; (width * height * 4) as usize];
+        let data1 = vec![128u8; (width * height * 4) as usize];
+        let data2 = vec![128u8; (width * height * 4) as usize];
 
         let adj = QuickFixAdjustments {
             grain: Some(GrainSettings {
@@ -860,10 +850,8 @@ mod tests {
             ..Default::default()
         };
 
-        let res1 =
-            operations::process_frame_internal(&mut data1, width, height, &adj, None).unwrap();
-        let res2 =
-            operations::process_frame_internal(&mut data2, width, height, &adj, None).unwrap();
+        let res1 = operations::process_frame_internal(&data1, width, height, &adj, None).unwrap();
+        let res2 = operations::process_frame_internal(&data2, width, height, &adj, None).unwrap();
 
         assert_eq!(
             res1.0, res2.0,
@@ -875,9 +863,9 @@ mod tests {
     fn test_pipeline_no_panic() {
         let width = 10;
         let height = 10;
-        let mut data = vec![0u8; (width * height * 4) as usize];
+        let data = vec![0u8; (width * height * 4) as usize];
         let adj = QuickFixAdjustments::default();
-        let res = operations::process_frame_internal(&mut data, width, height, &adj, None);
+        let res = operations::process_frame_internal(&data, width, height, &adj, None);
         assert!(res.is_ok());
     }
 

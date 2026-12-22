@@ -39,6 +39,18 @@ A standalone Rust/WASM renderer for image adjustments (Geometry, Crop, Rotate, E
 - `pixi run lint`: Run `cargo fmt` and `cargo clippy`.
 - `pixi run build`: Build the WASM package and bundle it.
 
+### Benchmark
+
+`bench_effects` times every effect on a 1440x960 photo and prints a checksum of the result, so a faster version can be compared with the current one:
+
+```bash
+cargo run --release --example bench_effects
+cargo build --release --example bench_effects --target wasm32-wasip1
+node scripts/run-wasi.mjs target/wasm32-wasip1/release/examples/bench_effects.wasm
+```
+
+The WASM build uses SIMD, which all current browsers support (Safari since 16.4).
+
 ## Architecture
 
 - **`quickfix-renderer`**: Rust crate compiled to WASM.

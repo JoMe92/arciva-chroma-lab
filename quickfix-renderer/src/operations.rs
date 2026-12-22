@@ -6,15 +6,37 @@ use crate::{
 use image::{ImageBuffer, Rgba, RgbaImage};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
-use rand_distr::{Distribution, Normal};
+use rand_distr::{Distribution, StandardNormal};
+use std::sync::{Arc, Mutex};
 
-// Helper to clamp values
-fn clamp(v: f32, min_val: f32, max_val: f32) -> f32 {
-    v.max(min_val).min(max_val)
+// `f32::max` and `f32::min` are function calls in WASM. Comparisons are single instructions.
+#[inline(always)]
+fn fmax(a: f32, b: f32) -> f32 {
+    if a > b {
+        a
+    } else {
+        b
+    }
 }
 
+#[inline(always)]
+fn fmin(a: f32, b: f32) -> f32 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+#[inline(always)]
+fn clamp(v: f32, min_val: f32, max_val: f32) -> f32 {
+    fmin(fmax(v, min_val), max_val)
+}
+
+#[inline(always)]
 fn clamp_u8(v: f32) -> u8 {
-    clamp(v, 0.0, 255.0) as u8
+    // The conversion saturates at 0 and 255.
+    v as u8
 }
 
 use crate::api_types::Lut3DSettings;
@@ -41,7 +63,7 @@ pub fn compute_histogram(data: &[u8]) -> Vec<u32> {
 }
 
 pub fn process_frame_internal(
-    data: &mut [u8],
+    data: &[u8],
     width: u32,
     height: u32,
     adjustments: &QuickFixAdjustments,
@@ -71,19 +93,9 @@ pub fn process_frame_internal(
         apply_denoise_in_place(&mut img, denoise);
     }
 
-    // 4. Exposure
-    if let Some(exp) = &adjustments.exposure {
-        apply_exposure_in_place(&mut img, exp);
-    }
-
-    // 5. Color
-    if let Some(col) = &adjustments.color {
-        apply_color_balance_in_place(&mut img, col);
-    }
-
-    // 6. Curves
-    if let Some(curves) = &adjustments.curves {
-        apply_curves_in_place(&mut img, curves);
+    // 4. - 6. Exposure, color and curves
+    if let Some(tone) = ToneTables::new(adjustments) {
+        tone.apply(&mut img);
     }
 
     // 7. HSL
@@ -170,6 +182,7 @@ pub fn final_render_tiled(
         padding += (sharpen.radius.max(0.1) * 2.0).ceil() as i32 + 1;
     }
     let noise = adjustments.grain.as_ref().and_then(grain_noise);
+    let tone = ToneTables::new(adjustments);
 
     let d_matrix = if let Some(geo) = &adjustments.geometry {
         let v = clamp(geo.vertical.unwrap_or(0.0), -1.0, 1.0);
@@ -366,14 +379,8 @@ pub fn final_render_tiled(
         if let Some(denoise) = &adjustments.denoise {
             apply_denoise_in_place(&mut tile_buffer, denoise);
         }
-        if let Some(exp) = &adjustments.exposure {
-            apply_exposure_in_place(&mut tile_buffer, exp);
-        }
-        if let Some(col) = &adjustments.color {
-            apply_color_balance_in_place(&mut tile_buffer, col);
-        }
-        if let Some(curves) = &adjustments.curves {
-            apply_curves_in_place(&mut tile_buffer, curves);
+        if let Some(tone) = &tone {
+            tone.apply(&mut tile_buffer);
         }
         if let Some(hsl) = &adjustments.hsl {
             apply_hsl_in_place(&mut tile_buffer, hsl);
@@ -457,7 +464,6 @@ pub fn final_render_tiled(
     Ok((result, final_w, final_h))
 }
 
-// Bicubic interpolation helper
 fn get_pixel_clamped(img: &RgbaImage, x: i32, y: i32) -> Rgba<u8> {
     let w = img.width() as i32;
     let h = img.height() as i32;
@@ -478,6 +484,7 @@ fn cubic_weights(t: f32) -> [f32; 4] {
     ]
 }
 
+#[inline]
 fn sample_bicubic(img: &RgbaImage, u: f32, v: f32) -> Rgba<u8> {
     let (x, y) = (u - 0.5, v - 0.5);
     let (x_floor, y_floor) = (x.floor(), y.floor());
@@ -485,21 +492,38 @@ fn sample_bicubic(img: &RgbaImage, u: f32, v: f32) -> Rgba<u8> {
     let weights_y = cubic_weights(y - y_floor);
 
     let (width, height) = (img.width() as i32, img.height() as i32);
-    let columns: [usize; 4] =
-        std::array::from_fn(|i| (x_floor as i32 - 1 + i as i32).clamp(0, width - 1) as usize * 4);
+    let (left, top) = (x_floor as i32 - 1, y_floor as i32 - 1);
     let stride = width as usize * 4;
     let data = img.as_raw();
 
-    let mut result = [0.0f32; 4];
-    for (i, weight_y) in weights_y.iter().enumerate() {
-        let row_index = (y_floor as i32 - 1 + i as i32).clamp(0, height - 1) as usize;
-        let row = &data[row_index * stride..(row_index + 1) * stride];
-        for (column, weight_x) in columns.iter().zip(&weights_x) {
-            let pixel = &row[*column..*column + 4];
-            let weight = weight_x * weight_y;
-            for c in 0..4 {
-                result[c] += pixel[c] as f32 * weight;
+    let mut block = [[0u8; 16]; 4];
+    if left >= 0 && top >= 0 && left + 4 <= width && top + 4 <= height {
+        let start = top as usize * stride + left as usize * 4;
+        for (i, line) in block.iter_mut().enumerate() {
+            line.copy_from_slice(&data[start + i * stride..][..16]);
+        }
+    } else {
+        // The edge pixels repeat outside the image.
+        for (i, line) in block.iter_mut().enumerate() {
+            let row = (top + i as i32).clamp(0, height - 1) as usize * stride;
+            for (j, pixel) in line.chunks_exact_mut(4).enumerate() {
+                let column = (left + j as i32).clamp(0, width - 1) as usize * 4;
+                pixel.copy_from_slice(&data[row + column..][..4]);
             }
+        }
+    }
+
+    // Four rows into one, then four pixels into one. Whole rows suit SIMD.
+    let mut row = [0.0f32; 16];
+    for (line, weight) in block.iter().zip(&weights_y) {
+        for (sum, value) in row.iter_mut().zip(line) {
+            *sum += *value as f32 * weight;
+        }
+    }
+    let mut result = [0.0f32; 4];
+    for (pixel, weight) in row.chunks_exact(4).zip(&weights_x) {
+        for (sum, value) in result.iter_mut().zip(pixel) {
+            *sum += value * weight;
         }
     }
     Rgba(result.map(|value| clamp_u8(value + 0.5)))
@@ -638,62 +662,22 @@ pub(crate) fn copy_region(data: &[u8], stride: u32, region: (u32, u32, u32, u32)
 }
 
 fn apply_crop_rotate(img: &RgbaImage, settings: &CropSettings) -> RgbaImage {
-    let mut result = img.clone();
-
-    // Rotation
-    if let Some(rot) = settings.rotation {
-        if rot.abs() > 1e-5 {
-            // Python: result.rotate(-settings.rotation, resample=Image.Resampling.BICUBIC, expand=False)
-            // We need to rotate around center, keeping size same.
-            // We can reuse the same sampling logic as Geometry!
-            // Just map output pixels to input pixels via rotation matrix.
-
-            let angle_rad = -rot.to_radians(); // Python uses degrees
-            let cos_a = angle_rad.cos();
-            let sin_a = angle_rad.sin();
-
-            let w = result.width();
-            let h = result.height();
-            let cx = w as f32 / 2.0;
-            let cy = h as f32 / 2.0;
-
-            let mut rotated = RgbaImage::new(w, h);
-
-            for y in 0..h {
-                for x in 0..w {
-                    // Output coords relative to center
-                    let dx = x as f32 + 0.5 - cx;
-                    let dy = y as f32 + 0.5 - cy;
-
-                    // Rotate backwards to find source
-                    // x_src = x_dst * cos - y_dst * sin
-                    // y_src = x_dst * sin + y_dst * cos
-                    // (Inverse rotation is -angle)
-                    // Wait, we want to map Dest -> Source.
-                    // If we rotate image by Theta, then Source = Rotate(-Theta) * Dest
-                    // So we use -angle_rad.
-                    // But `angle_rad` is already `-rot`.
-                    // So we use `-angle_rad` = `rot`.
-
-                    let src_dx = dx * cos_a + dy * sin_a;
-                    let src_dy = -dx * sin_a + dy * cos_a;
-
-                    let src_x = src_dx + cx;
-                    let src_y = src_dy + cy;
-
-                    rotated.put_pixel(x, y, sample_bicubic(&result, src_x, src_y));
-                }
-            }
-            result = rotated;
-        }
+    let (left, top, width, height) = crop_region(img.width(), img.height(), settings);
+    let rotation = settings.rotation.unwrap_or(0.0);
+    if rotation.abs() <= 1e-5 {
+        return image::imageops::crop_imm(img, left, top, width, height).to_image();
     }
 
-    let (x, y, w, h) = crop_region(result.width(), result.height(), settings);
-    if (w, h) != result.dimensions() {
-        result = image::imageops::crop_imm(&result, x, y, w, h).to_image();
-    }
+    // The photo turns around its centre and keeps its size.
+    let (sin, cos) = (-rotation.to_radians()).sin_cos();
+    let (cx, cy) = (img.width() as f32 / 2.0, img.height() as f32 / 2.0);
 
-    result
+    // Only the visible part is sampled.
+    RgbaImage::from_fn(width, height, |x, y| {
+        let dx = (left + x) as f32 + 0.5 - cx;
+        let dy = (top + y) as f32 + 0.5 - cy;
+        sample_bicubic(img, dx * cos + dy * sin + cx, -dx * sin + dy * cos + cy)
+    })
 }
 
 fn apply_lens_distortion(img: &RgbaImage, settings: &LensDistortionSettings) -> RgbaImage {
@@ -743,104 +727,108 @@ fn apply_lens_distortion(img: &RgbaImage, settings: &LensDistortionSettings) -> 
     new_img
 }
 
-fn apply_exposure_in_place(img: &mut RgbaImage, settings: &ExposureSettings) {
-    let exposure = settings.exposure.unwrap_or(0.0);
-    let contrast = settings.contrast.unwrap_or(1.0);
-    let highlights = settings.highlights.unwrap_or(0.0);
-    let shadows = settings.shadows.unwrap_or(0.0);
+/// Exposure, color balance and curves change every channel on its own, so their
+/// combined effect fits into one table per channel.
+struct ToneTables([[u8; 256]; 3]);
 
-    let exposure_factor = 2.0_f32.powf(exposure);
+impl ToneTables {
+    fn new(adjustments: &QuickFixAdjustments) -> Option<Self> {
+        let steps = [
+            adjustments.exposure.as_ref().map(exposure_tables),
+            adjustments.color.as_ref().map(color_balance_tables),
+            adjustments.curves.as_ref().map(curve_tables),
+        ];
+        steps.into_iter().flatten().reduce(|first, second| {
+            Self(std::array::from_fn(|c| {
+                first.0[c].map(|value| second.0[c][value as usize])
+            }))
+        })
+    }
 
-    for pixel in img.pixels_mut() {
-        let r = pixel[0] as f32 / 255.0;
-        let g = pixel[1] as f32 / 255.0;
-        let b = pixel[2] as f32 / 255.0;
-        let a = pixel[3];
-
-        // Exposure
-        let mut r = r * exposure_factor;
-        let mut g = g * exposure_factor;
-        let mut b = b * exposure_factor;
-
-        // Contrast
-        if (contrast - 1.0).abs() > 1e-3 {
-            r = (r - 0.5) * contrast + 0.5;
-            g = (g - 0.5) * contrast + 0.5;
-            b = (b - 0.5) * contrast + 0.5;
+    fn apply(&self, img: &mut RgbaImage) {
+        let [red, green, blue] = &self.0;
+        for pixel in img.chunks_exact_mut(4) {
+            pixel[0] = red[pixel[0] as usize];
+            pixel[1] = green[pixel[1] as usize];
+            pixel[2] = blue[pixel[2] as usize];
         }
-
-        // Highlights / Shadows
-        if highlights != 0.0 {
-            let hm_r = clamp((r - 0.5) * 2.0, 0.0, 1.0);
-            let hm_g = clamp((g - 0.5) * 2.0, 0.0, 1.0);
-            let hm_b = clamp((b - 0.5) * 2.0, 0.0, 1.0);
-
-            r += hm_r * highlights * 0.5;
-            g += hm_g * highlights * 0.5;
-            b += hm_b * highlights * 0.5;
-        }
-
-        if shadows != 0.0 {
-            let sm_r = clamp((0.5 - r) * 2.0, 0.0, 1.0);
-            let sm_g = clamp((0.5 - g) * 2.0, 0.0, 1.0);
-            let sm_b = clamp((0.5 - b) * 2.0, 0.0, 1.0);
-
-            r += sm_r * shadows * 0.5;
-            g += sm_g * shadows * 0.5;
-            b += sm_b * shadows * 0.5;
-        }
-
-        pixel[0] = clamp_u8(r * 255.0);
-        pixel[1] = clamp_u8(g * 255.0);
-        pixel[2] = clamp_u8(b * 255.0);
-        pixel[3] = a;
     }
 }
 
-fn apply_color_balance_in_place(img: &mut RgbaImage, settings: &ColorSettings) {
-    let temp = clamp(settings.temperature.unwrap_or(0.0), -1.0, 1.0);
-    let tint = clamp(settings.tint.unwrap_or(0.0), -1.0, 1.0);
+fn exposure_tables(settings: &ExposureSettings) -> ToneTables {
+    let contrast = settings.contrast.unwrap_or(1.0);
+    let highlights = settings.highlights.unwrap_or(0.0);
+    let shadows = settings.shadows.unwrap_or(0.0);
+    let exposure_factor = 2.0_f32.powf(settings.exposure.unwrap_or(0.0));
 
+    let table = std::array::from_fn(|i| {
+        let mut v = i as f32 / 255.0 * exposure_factor;
+        if (contrast - 1.0).abs() > 1e-3 {
+            v = (v - 0.5) * contrast + 0.5;
+        }
+        if highlights != 0.0 {
+            v += clamp((v - 0.5) * 2.0, 0.0, 1.0) * highlights * 0.5;
+        }
+        if shadows != 0.0 {
+            v += clamp((0.5 - v) * 2.0, 0.0, 1.0) * shadows * 0.5;
+        }
+        clamp_u8(v * 255.0)
+    });
+    ToneTables([table; 3])
+}
+
+fn color_balance_tables(settings: &ColorSettings) -> ToneTables {
+    let mut temp = clamp(settings.temperature.unwrap_or(0.0), -1.0, 1.0);
+    let mut tint = clamp(settings.tint.unwrap_or(0.0), -1.0, 1.0);
     if temp.abs() < 1e-5 && tint.abs() < 1e-5 {
-        return;
+        (temp, tint) = (0.0, 0.0);
     }
 
-    let temp_r = 1.0 + temp * 0.25;
-    let temp_b = 1.0 - temp * 0.25;
-    let tint_g = 1.0 - tint * 0.2;
     let tint_rb = 1.0 + tint * 0.1;
-
-    let f_r = temp_r * tint_rb;
-    let f_g = tint_g;
-    let f_b = temp_b * tint_rb;
-
-    for pixel in img.pixels_mut() {
-        let r = pixel[0] as f32;
-        let g = pixel[1] as f32;
-        let b = pixel[2] as f32;
-
-        pixel[0] = clamp_u8(r * f_r);
-        pixel[1] = clamp_u8(g * f_g);
-        pixel[2] = clamp_u8(b * f_b);
-    }
+    let factors = [
+        (1.0 + temp * 0.25) * tint_rb,
+        1.0 - tint * 0.2,
+        (1.0 - temp * 0.25) * tint_rb,
+    ];
+    ToneTables(factors.map(|factor| std::array::from_fn(|i| clamp_u8(i as f32 * factor))))
 }
 
 const NOISE_TILE_SIZE: usize = 1024;
 
 /// Deterministic noise that repeats every `NOISE_TILE_SIZE` pixels, so it can be
 /// generated once and shared by all tiles of an export.
-fn grain_noise(settings: &GrainSettings) -> Option<Vec<f32>> {
+struct GrainNoise {
+    unit: Arc<Vec<f32>>,
+    sigma: f32,
+}
+
+fn grain_noise(settings: &GrainSettings) -> Option<GrainNoise> {
     if settings.amount <= 0.0 {
         return None;
     }
-    let sigma = clamp(settings.amount, 0.0, 1.0) * 25.0;
-    let normal = Normal::new(0.0, sigma).ok()?;
-    let mut rng = ChaCha8Rng::seed_from_u64(settings.seed.unwrap_or(42));
-    Some(
-        (0..NOISE_TILE_SIZE * NOISE_TILE_SIZE)
-            .map(|_| normal.sample(&mut rng))
+    Some(GrainNoise {
+        unit: unit_noise(settings.seed.unwrap_or(42)),
+        sigma: clamp(settings.amount, 0.0, 1.0) * 25.0,
+    })
+}
+
+/// Normally distributed noise. The last one is kept, because generating it takes
+/// longer than applying it and the seed rarely changes.
+fn unit_noise(seed: u64) -> Arc<Vec<f32>> {
+    static LAST: Mutex<Option<(u64, Arc<Vec<f32>>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((_, noise)) = last.as_ref().filter(|(known, _)| *known == seed) {
+        return noise.clone();
+    }
+    let rng = ChaCha8Rng::seed_from_u64(seed);
+    let noise: Arc<Vec<f32>> = Arc::new(
+        StandardNormal
+            .sample_iter(rng)
+            .take(NOISE_TILE_SIZE * NOISE_TILE_SIZE)
             .collect(),
-    )
+    );
+    *last = Some((seed, noise.clone()));
+    noise
 }
 
 pub(crate) fn apply_grain_in_place(
@@ -857,7 +845,7 @@ pub(crate) fn apply_grain_in_place(
 fn apply_grain_noise(
     img: &mut RgbaImage,
     settings: &GrainSettings,
-    noise_tile: &[f32],
+    noise: &GrainNoise,
     offset_x: u32,
     offset_y: u32,
 ) {
@@ -866,30 +854,19 @@ fn apply_grain_noise(
         "coarse" => 4,
         _ => 1,
     };
-    let (width, height) = img.dimensions();
-
-    // Apply noise
-    for y in 0..height {
-        let global_y = offset_y.wrapping_add(y);
-        let ny = global_y / scale;
-
-        for x in 0..width {
-            let global_x = offset_x.wrapping_add(x);
-            let nx = global_x / scale;
-
-            // Sample from tile
-            let tile_idx = ((ny as usize % NOISE_TILE_SIZE) * NOISE_TILE_SIZE)
-                + (nx as usize % NOISE_TILE_SIZE);
-            let noise_val = noise_tile[tile_idx];
-
-            let pixel = img.get_pixel_mut(x, y);
-            let r = pixel[0] as f32 + noise_val;
-            let g = pixel[1] as f32 + noise_val;
-            let b = pixel[2] as f32 + noise_val;
-
-            pixel[0] = clamp_u8(r);
-            pixel[1] = clamp_u8(g);
-            pixel[2] = clamp_u8(b);
+    let width = img.width();
+    if width == 0 {
+        return;
+    }
+    for (y, row) in img.chunks_exact_mut(width as usize * 4).enumerate() {
+        let ny = (offset_y.wrapping_add(y as u32) / scale) as usize % NOISE_TILE_SIZE;
+        let noise_row = &noise.unit[ny * NOISE_TILE_SIZE..][..NOISE_TILE_SIZE];
+        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+            let nx = (offset_x.wrapping_add(x as u32) / scale) as usize % NOISE_TILE_SIZE;
+            let value = noise_row[nx] * noise.sigma;
+            for channel in &mut pixel[..3] {
+                *channel = clamp_u8(*channel as f32 + value);
+            }
         }
     }
 }
@@ -1030,8 +1007,8 @@ fn rgb_to_hsl(rgb: [f32; 3]) -> [f32; 3] {
     let g = rgb[1];
     let b = rgb[2];
 
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
+    let max = fmax(fmax(r, g), b);
+    let min = fmin(fmin(r, g), b);
     let delta = max - min;
 
     let mut h = 0.0;
@@ -1160,7 +1137,7 @@ pub(crate) fn apply_hsl_in_place(img: &mut RgbaImage, settings: &HslSettings) {
     }
 }
 
-pub(crate) fn apply_curves_in_place(img: &mut RgbaImage, settings: &CurvesSettings) {
+fn curve_tables(settings: &CurvesSettings) -> ToneTables {
     let master_lut = settings
         .master
         .as_ref()
@@ -1211,11 +1188,7 @@ pub(crate) fn apply_curves_in_place(img: &mut RgbaImage, settings: &CurvesSettin
         combined_b[i] = clamp_u8(b_final * 255.0);
     }
 
-    for pixel in img.pixels_mut() {
-        pixel[0] = combined_r[pixel[0] as usize];
-        pixel[1] = combined_g[pixel[1] as usize];
-        pixel[2] = combined_b[pixel[2] as usize];
-    }
+    ToneTables([combined_r, combined_g, combined_b])
 }
 
 fn sample_lut_linear(lut: &[f32], x: f32) -> f32 {
@@ -1450,8 +1423,8 @@ pub(crate) fn apply_split_toning_in_place(img: &mut RgbaImage, settings: &SplitT
         let mid = 0.5 + balance * 0.5;
 
         // Shadow/Highlight masks with smooth transition
-        let highlight_mask = clamp((lum - mid) / (1.0 - mid).max(0.01), 0.0, 1.0);
-        let shadow_mask = 1.0 - clamp(lum / mid.max(0.01), 0.0, 1.0);
+        let highlight_mask = clamp((lum - mid) / fmax(1.0 - mid, 0.01), 0.0, 1.0);
+        let shadow_mask = 1.0 - clamp(lum / fmax(mid, 0.01), 0.0, 1.0);
 
         // Blending (Soft Light behavior)
         fn soft_light(base: f32, blend: f32) -> f32 {
@@ -1534,7 +1507,7 @@ pub(crate) fn apply_vignette_in_place(
 
             // Distance calculation
             let dist_oval = (dx_sq + dy_sq).sqrt();
-            let dist_rect = dx_abs.max(dy_abs);
+            let dist_rect = fmax(dx_abs, dy_abs);
 
             let dist = if roundness >= 0.0 {
                 dist_oval * (1.0 - roundness) + dist_rect * roundness
@@ -1546,7 +1519,7 @@ pub(crate) fn apply_vignette_in_place(
             let low = midpoint * (1.0 - 0.9 * feather);
             let high = 1.0 + feather;
 
-            let t = (dist - low) / (high - low).max(1e-5);
+            let t = (dist - low) / fmax(high - low, 1e-5);
             let t = clamp(t, 0.0, 1.0);
 
             let mask = t * t * (3.0 - 2.0 * t);
@@ -1587,27 +1560,77 @@ pub(crate) fn apply_sharpen_in_place(img: &mut RgbaImage, settings: &SharpenSett
         return;
     }
 
-    let radius = settings.radius.max(0.1);
-    // Use standard gaussian blur for sharpening (usually small radius)
-    // image::imageops::blur uses Gaussian
-    let blurred = image::imageops::blur(img, radius);
+    let (width, height) = (img.width() as usize, img.height() as usize);
+    let sigma = settings.radius.max(0.1);
+    let rows = gaussian_windows(sigma, height);
+    let columns = gaussian_windows(sigma, width);
+    // Columns whose window is complete share one set of weights.
+    let reach = (sigma * 2.0 + 0.5).ceil() as usize - 1;
+    let inner = reach..width.saturating_sub(reach).max(reach);
 
-    let threshold = settings.threshold;
+    let stride = width * 4;
+    let source = img.as_raw().clone();
+    let mut vertical = vec![0.0f32; stride];
+    let mut blurred = vec![0.0f32; stride];
+    let buffer: &mut [u8] = img;
+    for (out, (top, weights)) in buffer.chunks_exact_mut(stride).zip(&rows) {
+        vertical.fill(0.0);
+        for (i, weight) in weights.iter().enumerate() {
+            let line = &source[(top + i) * stride..][..stride];
+            for (sum, value) in vertical.iter_mut().zip(line) {
+                *sum += *value as f32 * weight;
+            }
+        }
 
-    for (x, y, pixel) in img.enumerate_pixels_mut() {
-        let blur_px = blurred.get_pixel(x, y);
+        blurred.fill(0.0);
+        if !inner.is_empty() {
+            let target = &mut blurred[inner.start * 4..inner.end * 4];
+            for (i, weight) in columns[inner.start].1.iter().enumerate() {
+                for (sum, value) in target.iter_mut().zip(&vertical[i * 4..]) {
+                    *sum += value * weight;
+                }
+            }
+        }
+        for x in (0..width).filter(|x| !inner.contains(x)) {
+            let (left, weights) = &columns[x];
+            for (i, weight) in weights.iter().enumerate() {
+                for c in 0..3 {
+                    blurred[x * 4 + c] += vertical[(left + i) * 4 + c] * weight;
+                }
+            }
+        }
 
-        for c in 0..3 {
-            let val = pixel[c] as f32;
-            let blur_val = blur_px[c] as f32;
-
-            let diff = val - blur_val;
-            if diff.abs() * 255.0 >= threshold {
-                let new_val = val + diff * settings.amount;
-                pixel[c] = clamp_u8(new_val);
+        for (pixel, blur) in out.chunks_exact_mut(4).zip(blurred.chunks_exact(4)) {
+            for c in 0..3 {
+                let value = pixel[c] as f32;
+                let diff = value - clamp_u8(blur[c] + 0.5) as f32;
+                if diff.abs() * 255.0 >= settings.threshold {
+                    pixel[c] = clamp_u8(value + diff * settings.amount);
+                }
             }
         }
     }
+}
+
+/// For every position the first sample of its Gaussian window and the weights.
+/// The window ends at the edge of the image.
+fn gaussian_windows(sigma: f32, length: usize) -> Vec<(usize, Vec<f32>)> {
+    let support = sigma * 2.0;
+    (0..length)
+        .map(|position| {
+            let center = position as f32 + 0.5;
+            let first = (center - support).floor().max(0.0) as usize;
+            let end = ((center + support).ceil() as usize).clamp(first + 1, length);
+            let weights: Vec<f32> = (first..end)
+                .map(|i| {
+                    let distance = i as f32 - position as f32;
+                    (-(distance * distance) / (2.0 * sigma * sigma)).exp()
+                })
+                .collect();
+            let total: f32 = weights.iter().sum();
+            (first, weights.iter().map(|weight| weight / total).collect())
+        })
+        .collect()
 }
 
 pub(crate) fn apply_clarity_in_place(img: &mut RgbaImage, settings: &ClaritySettings) {
@@ -1624,27 +1647,86 @@ fn clarity_radius(width: u32, height: u32) -> u32 {
     (width.min(height) as f32 / 64.0).clamp(8.0, 100.0) as u32
 }
 
+/// Adds the difference to a box blur. The blur keeps running sums, so its cost does
+/// not depend on the radius.
 fn apply_clarity_with_radius(img: &mut RgbaImage, settings: &ClaritySettings, radius: u32) {
-    // Use fast box blur approximation (1 pass is often enough for clarity effect,
-    // but 3 passes is smoother. Let's do 2 passes for speed/quality balance)
-    let blurred = fast_box_blur(img, radius);
-    // let blurred = fast_box_blur(&blurred, radius as u32); // Second pass if needed
+    let (width, height) = (img.width() as usize, img.height() as usize);
+    let radius = radius as usize;
+    if width == 0 || height == 0 || radius == 0 {
+        return;
+    }
+    let stride = width * 4;
+    let mean = BoxMean::new(2 * radius + 1);
 
-    for (x, y, pixel) in img.enumerate_pixels_mut() {
-        let blur_px = blurred.get_pixel(x, y);
-
-        // Apply to RGB roughly or specific channel?
-        // Simple Unsharp Mask logic
-        for c in 0..3 {
-            let val = pixel[c] as f32;
-            let blur_val = blur_px[c] as f32;
-            let diff = val - blur_val;
-
-            // Clarity typically adds mid-tone contrast using Soft Light or Overlay blending of High Pass
-            // Or just straight unsharp mask.
-            let new_val = val + diff * settings.amount;
-            pixel[c] = clamp_u8(new_val);
+    let mut horizontal = vec![0u8; stride * height];
+    for (line, out) in img
+        .chunks_exact(stride)
+        .zip(horizontal.chunks_exact_mut(stride))
+    {
+        let pixel = |x: usize| -> [u32; 3] {
+            let at = x.min(width - 1) * 4;
+            [line[at] as u32, line[at + 1] as u32, line[at + 2] as u32]
+        };
+        let mut sums = pixel(0).map(|value| value * (radius as u32 + 1));
+        for x in 1..=radius {
+            let entering = pixel(x);
+            for c in 0..3 {
+                sums[c] += entering[c];
+            }
         }
+        for (x, target) in out.chunks_exact_mut(4).enumerate() {
+            for c in 0..3 {
+                target[c] = mean.of(sums[c]);
+            }
+            let entering = pixel(x + radius + 1);
+            let leaving = pixel(x.saturating_sub(radius));
+            for c in 0..3 {
+                sums[c] = sums[c] + entering[c] - leaving[c];
+            }
+        }
+    }
+
+    // Whole rows at a time, which reads the memory in order.
+    let row = |y: usize| &horizontal[y.min(height - 1) * stride..][..stride];
+    let mut sums: Vec<u32> = row(0)
+        .iter()
+        .map(|value| *value as u32 * (radius as u32 + 1))
+        .collect();
+    for y in 1..=radius {
+        for (sum, value) in sums.iter_mut().zip(row(y)) {
+            *sum += *value as u32;
+        }
+    }
+    let buffer: &mut [u8] = img;
+    for (y, out) in buffer.chunks_exact_mut(stride).enumerate() {
+        for (pixel, sums) in out.chunks_exact_mut(4).zip(sums.chunks_exact(4)) {
+            for c in 0..3 {
+                let value = pixel[c] as f32;
+                let blurred = mean.of(sums[c]) as f32;
+                pixel[c] = clamp_u8(value + (value - blurred) * settings.amount);
+            }
+        }
+        let entering = row(y + radius + 1);
+        let leaving = row(y.saturating_sub(radius));
+        for ((sum, entering), leaving) in sums.iter_mut().zip(entering).zip(leaving) {
+            *sum = *sum + *entering as u32 - *leaving as u32;
+        }
+    }
+}
+
+/// Divides sums of `count` bytes without a division per value.
+struct BoxMean(f32);
+
+impl BoxMean {
+    fn new(count: usize) -> Self {
+        Self(1.0 / count as f32)
+    }
+
+    /// Rounded down. The fractions of the exact result are at least `1 / count` apart,
+    /// so the small offset only makes up for the rounding of the factor.
+    #[inline(always)]
+    fn of(&self, sum: u32) -> u8 {
+        clamp_u8(sum as f32 * self.0 + 0.001)
     }
 }
 
@@ -1670,9 +1752,9 @@ pub(crate) fn apply_dehaze_in_place(img: &mut RgbaImage, settings: &DehazeSettin
         let g = pixel[1] as f32 / 255.0;
         let b = pixel[2] as f32 / 255.0;
 
-        let dark = r.min(g).min(b);
+        let dark = fmin(fmin(r, g), b);
         let transm = 1.0 - amount * dark;
-        let transm = transm.max(0.1); // Prevent div by zero
+        let transm = fmax(transm, 0.1); // Prevent div by zero
 
         // Recover: J = (I - 1) / t + 1
         // (Assuming Atmosphere is white)
@@ -1684,132 +1766,6 @@ pub(crate) fn apply_dehaze_in_place(img: &mut RgbaImage, settings: &DehazeSettin
         pixel[1] = clamp_u8(g_new * 255.0);
         pixel[2] = clamp_u8(b_new * 255.0);
     }
-}
-
-pub(crate) fn fast_box_blur(img: &RgbaImage, radius: u32) -> RgbaImage {
-    let (width, height) = img.dimensions();
-    if radius == 0 {
-        return img.clone();
-    }
-
-    let r = radius as i32;
-
-    // Simpler separative blur implementation
-    // Creates intermediate buffer
-    let mut h_blur = RgbaImage::new(width, height);
-
-    // Horizontal
-    for y in 0..height {
-        let mut sum_r: u32 = 0;
-        let mut sum_g: u32 = 0;
-        let mut sum_b: u32 = 0;
-        let mut count: u32 = 0;
-
-        // Initial window for x=0
-        for i in -r..=r {
-            let ix = i.clamp(0, width as i32 - 1) as u32;
-            let px = img.get_pixel(ix, y);
-            sum_r += px[0] as u32;
-            sum_g += px[1] as u32;
-            sum_b += px[2] as u32;
-            count += 1;
-        }
-
-        h_blur.put_pixel(
-            0,
-            y,
-            Rgba([
-                (sum_r / count) as u8,
-                (sum_g / count) as u8,
-                (sum_b / count) as u8,
-                255,
-            ]),
-        );
-
-        for x in 1..width {
-            // Remove x-r-1
-            let out_idx = (x as i32 - r - 1).clamp(0, width as i32 - 1) as u32;
-            let p_out = img.get_pixel(out_idx, y);
-            sum_r -= p_out[0] as u32;
-            sum_g -= p_out[1] as u32;
-            sum_b -= p_out[2] as u32;
-
-            // Add x+r
-            let in_idx = (x as i32 + r).clamp(0, width as i32 - 1) as u32;
-            let p_in = img.get_pixel(in_idx, y);
-            sum_r += p_in[0] as u32;
-            sum_g += p_in[1] as u32;
-            sum_b += p_in[2] as u32;
-
-            h_blur.put_pixel(
-                x,
-                y,
-                Rgba([
-                    (sum_r / count) as u8,
-                    (sum_g / count) as u8,
-                    (sum_b / count) as u8,
-                    255,
-                ]),
-            );
-        }
-    }
-
-    let mut v_blur = RgbaImage::new(width, height);
-    // Vertical
-    for x in 0..width {
-        let mut sum_r: u32 = 0;
-        let mut sum_g: u32 = 0;
-        let mut sum_b: u32 = 0;
-        let mut count: u32 = 0;
-
-        for i in -r..=r {
-            let iy = i.clamp(0, height as i32 - 1) as u32;
-            let px = h_blur.get_pixel(x, iy);
-            sum_r += px[0] as u32;
-            sum_g += px[1] as u32;
-            sum_b += px[2] as u32;
-            count += 1;
-        }
-
-        v_blur.put_pixel(
-            x,
-            0,
-            Rgba([
-                (sum_r / count) as u8,
-                (sum_g / count) as u8,
-                (sum_b / count) as u8,
-                255,
-            ]),
-        );
-
-        for y in 1..height {
-            let out_idx = (y as i32 - r - 1).clamp(0, height as i32 - 1) as u32;
-            let p_out = h_blur.get_pixel(x, out_idx);
-            sum_r -= p_out[0] as u32;
-            sum_g -= p_out[1] as u32;
-            sum_b -= p_out[2] as u32;
-
-            let in_idx = (y as i32 + r).clamp(0, height as i32 - 1) as u32;
-            let p_in = h_blur.get_pixel(x, in_idx);
-            sum_r += p_in[0] as u32;
-            sum_g += p_in[1] as u32;
-            sum_b += p_in[2] as u32;
-
-            let p_orig = img.get_pixel(x, y); // Preserve original alpha
-            v_blur.put_pixel(
-                x,
-                y,
-                Rgba([
-                    (sum_r / count) as u8,
-                    (sum_g / count) as u8,
-                    (sum_b / count) as u8,
-                    p_orig[3],
-                ]),
-            );
-        }
-    }
-
-    v_blur
 }
 
 #[cfg(test)]
@@ -1837,7 +1793,7 @@ mod tests {
             exposure: Some(1.0), // +1 stop = double values
             ..Default::default()
         };
-        apply_exposure_in_place(&mut img, &settings);
+        exposure_tables(&settings).apply(&mut img);
 
         let px = img.get_pixel(0, 0);
         // 100/255 * 2 = 200/255 approx.
@@ -1852,7 +1808,7 @@ mod tests {
             temperature: Some(0.5), // Warmer: more red, less blue
             ..Default::default()
         };
-        apply_color_balance_in_place(&mut img, &settings);
+        color_balance_tables(&settings).apply(&mut img);
 
         let px = img.get_pixel(0, 0);
         assert!(px[0] > 128); // Red increased
@@ -2083,7 +2039,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        apply_curves_in_place(&mut img, &settings);
+        curve_tables(&settings).apply(&mut img);
         let px = img.get_pixel(0, 0);
         // 64 -> ~32
         assert!(px[0] < 40);
@@ -2106,7 +2062,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        apply_curves_in_place(&mut img, &settings);
+        curve_tables(&settings).apply(&mut img);
         let px = img.get_pixel(0, 0);
         // Original: 100, Full curve: 200. Intensity 0.5 -> 150.
         assert!(px[0] > 140 && px[0] < 160);
@@ -2370,7 +2326,7 @@ mod tests {
         };
         let (tiled, w, h) = final_render_tiled(&data, 700, 530, &adjustments, None).unwrap();
         let (preview, pw, ph, _) =
-            process_frame_internal(&mut data.clone(), 700, 530, &adjustments, None).unwrap();
+            process_frame_internal(&data.clone(), 700, 530, &adjustments, None).unwrap();
         assert_eq!((w, h), (530, 530));
         assert_eq!((w, h), (pw, ph));
         assert!(tiled == preview);
@@ -2390,7 +2346,7 @@ mod tests {
         };
         let (tiled, _, _) = final_render_tiled(&data, 700, 530, &adjustments, None).unwrap();
         let (preview, _, _, _) =
-            process_frame_internal(&mut data.clone(), 700, 530, &adjustments, None).unwrap();
+            process_frame_internal(&data.clone(), 700, 530, &adjustments, None).unwrap();
         let worst = tiled
             .iter()
             .zip(&preview)
@@ -2463,7 +2419,7 @@ mod tests {
         };
         let (tiled, _, _) = final_render_tiled(&data, 300, 200, &adjustments, None).unwrap();
         let (preview, _, _, _) =
-            process_frame_internal(&mut data.clone(), 300, 200, &adjustments, None).unwrap();
+            process_frame_internal(&data.clone(), 300, 200, &adjustments, None).unwrap();
         let center = (100 * 300 + 150) * 4;
         for i in center..center + 40 {
             assert!(tiled[i].abs_diff(preview[i]) <= 1);
@@ -2606,5 +2562,43 @@ mod tests {
                 assert!(a.abs_diff(*e) <= 1, "{a} vs {e} at {luminance}/{color}");
             }
         }
+    }
+
+    #[test]
+    fn box_mean_rounds_down_like_an_integer_division() {
+        for count in [17usize, 45, 111, 201] {
+            let mean = BoxMean::new(count);
+            for sum in 0..=255 * count as u32 {
+                assert_eq!(mean.of(sum) as u32, sum / count as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn sharpen_uses_the_same_blur_as_the_image_crate() {
+        let source = RgbaImage::from_raw(97, 61, gradient(97, 61)).unwrap();
+        for radius in [0.1, 0.5, 1.0, 1.3, 2.7, 40.0] {
+            let blurred = image::imageops::blur(&source, radius);
+            // With this amount the result is the photo minus its blur.
+            let mut sharpened = source.clone();
+            let settings = SharpenSettings {
+                amount: 1.0,
+                radius,
+                threshold: 0.0,
+            };
+            apply_sharpen_in_place(&mut sharpened, &settings);
+            for ((new, old), blur) in sharpened.iter().zip(source.iter()).zip(blurred.iter()) {
+                let expected = (2 * *old as i32 - *blur as i32).clamp(0, 255);
+                assert!((*new as i32 - expected).abs() <= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn grain_depends_on_the_seed_only() {
+        let first = unit_noise(1);
+        let other = unit_noise(2);
+        assert_ne!(first, other);
+        assert_eq!(first, unit_noise(1));
     }
 }
