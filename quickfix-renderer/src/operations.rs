@@ -7,7 +7,6 @@ use image::{ImageBuffer, Rgba, RgbaImage};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, Normal};
-use std::cmp::max;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 fn clamp_v128(v: v128, min: v128, max: v128) -> v128 {
@@ -147,51 +146,12 @@ pub fn final_render_tiled(
     adjustments: &QuickFixAdjustments,
     lut_buffer: Option<(&[f32], u32)>,
 ) -> Result<(Vec<u8>, u32, u32), String> {
-    // 1. Calculate final dimensions (Reverse of Crop logic to determine size)
-    // Actually, we need to handle the Geometric pipeline to know the final size.
-    // Distortion: Keeps size.
-    // Geometry: Keeps size.
-    // Crop: Changes logic based on rotation/crop rect.
-
-    // We'll emulate the size calculation logic
-    let mut final_w = source_width;
-    let mut final_h = source_height;
-
-    // Step 2b+c: Crop/Rotate size calculation
-    if let Some(crop) = &adjustments.crop {
-        if let Some(rot) = crop.rotation {
-            if rot.abs() > 1e-5 {
-                // Rotation logic in apply_crop_rotate keeps size same!
-                // "let mut rotated = RgbaImage::new(w, h);"
-                // So rotation doesn't change size in this implementation.
-            }
-        }
-
-        let (w, h) = (final_w, final_h);
-
-        if let Some(rect) = &crop.rect {
-            // Explicit rect
-            let rx = clamp(rect.x, 0.0, 1.0);
-            let ry = clamp(rect.y, 0.0, 1.0);
-            let rw = clamp(rect.width, 0.0, 1.0 - rx);
-            let rh = clamp(rect.height, 0.0, 1.0 - ry);
-            if rw > 0.0 && rh > 0.0 {
-                final_w = max(1, (w as f32 * rw).round() as u32);
-                final_h = max(1, (h as f32 * rh).round() as u32);
-            }
-        } else if let Some(ar) = crop.aspect_ratio {
-            if ar > 0.0 {
-                let current_ratio = w as f32 / h as f32;
-                if (current_ratio - ar).abs() > 1e-3 {
-                    if current_ratio > ar {
-                        final_w = (h as f32 * ar).round() as u32;
-                    } else {
-                        final_h = (w as f32 / ar).round() as u32;
-                    }
-                }
-            }
-        }
-    }
+    // Only cropping changes the size; rotation, geometry and distortion keep it.
+    let (crop_x, crop_y, final_w, final_h) = match &adjustments.crop {
+        Some(crop) => crop_region(source_width, source_height, crop),
+        None => (0, 0, source_width, source_height),
+    };
+    let (crop_off_x, crop_off_y) = (crop_x as i32, crop_y as i32);
 
     // Convert source to image for random access
     // Note: This allocation is unavoidable unless we use raw pointers/unsafe heavily for the source.
@@ -258,37 +218,6 @@ pub fn final_render_tiled(
         )
     };
 
-    // Calculate crop offset in the "rotated/geometry" space
-    let (crop_off_x, crop_off_y) = if let Some(crop) = &adjustments.crop {
-        let w = source_width;
-        let h = source_height;
-        if let Some(rect) = &crop.rect {
-            (
-                (w as f32 * rect.x).round() as i32,
-                (h as f32 * rect.y).round() as i32,
-            )
-        } else if let Some(ar) = crop.aspect_ratio {
-            if ar > 0.0 {
-                let current_ratio = w as f32 / h as f32;
-                if (current_ratio - ar).abs() > 1e-3 {
-                    let (nw, nh) = if current_ratio > ar {
-                        ((h as f32 * ar).round() as u32, h)
-                    } else {
-                        (w, (w as f32 / ar).round() as u32)
-                    };
-                    (((w - nw) / 2) as i32, ((h - nh) / 2) as i32)
-                } else {
-                    (0, 0)
-                }
-            } else {
-                (0, 0)
-            }
-        } else {
-            (0, 0)
-        }
-    } else {
-        (0, 0)
-    };
     let flips = adjustments
         .geometry
         .as_ref()
@@ -619,9 +548,9 @@ fn apply_geometry(img: &RgbaImage, settings: &GeometrySettings) -> RgbaImage {
     let h_f32 = height as f32;
 
     for y in 0..height {
-        let v_coord = y as f32 / h_f32; // Normalised Output V
+        let v_coord = (y as f32 + 0.5) / h_f32; // Normalised Output V
         for x in 0..width {
-            let u_coord = x as f32 / w_f32; // Normalised Output U
+            let u_coord = (x as f32 + 0.5) / w_f32; // Normalised Output U
 
             // 1. Homography Transform
             // src_h = H * (u, v, 1)
@@ -670,6 +599,49 @@ fn apply_geometry(img: &RgbaImage, settings: &GeometrySettings) -> RgbaImage {
     new_img
 }
 
+/// The part of a `width` x `height` frame that a crop keeps, as (x, y, width, height).
+pub fn crop_region(width: u32, height: u32, crop: &CropSettings) -> (u32, u32, u32, u32) {
+    let (w, h) = (width as f32, height as f32);
+    if let Some(rect) = &crop.rect {
+        let x = clamp(rect.x, 0.0, 1.0);
+        let y = clamp(rect.y, 0.0, 1.0);
+        let crop_w = clamp(rect.width, 0.0, 1.0 - x);
+        let crop_h = clamp(rect.height, 0.0, 1.0 - y);
+        if crop_w > 0.0 && crop_h > 0.0 {
+            let x = ((w * x).round() as u32).min(width - 1);
+            let y = ((h * y).round() as u32).min(height - 1);
+            return (
+                x,
+                y,
+                ((w * crop_w).round() as u32).clamp(1, width - x),
+                ((h * crop_h).round() as u32).clamp(1, height - y),
+            );
+        }
+    } else if let Some(ratio) = crop.aspect_ratio.filter(|ratio| *ratio > 0.0) {
+        let current = w / h;
+        if (current - ratio).abs() > 1e-3 {
+            let (crop_w, crop_h) = if current > ratio {
+                (((h * ratio).round() as u32).max(1), height)
+            } else {
+                (width, ((w / ratio).round() as u32).max(1))
+            };
+            return ((width - crop_w) / 2, (height - crop_h) / 2, crop_w, crop_h);
+        }
+    }
+    (0, 0, width, height)
+}
+
+/// Copies one region out of tightly packed RGBA data.
+pub(crate) fn copy_region(data: &[u8], stride: u32, region: (u32, u32, u32, u32)) -> Vec<u8> {
+    let (x, y, width, height) = region;
+    let mut out = Vec::with_capacity(width as usize * height as usize * 4);
+    for row in y..y + height {
+        let start = (row as usize * stride as usize + x as usize) * 4;
+        out.extend_from_slice(&data[start..start + width as usize * 4]);
+    }
+    out
+}
+
 fn apply_crop_rotate(img: &RgbaImage, settings: &CropSettings) -> RgbaImage {
     let mut result = img.clone();
 
@@ -695,8 +667,8 @@ fn apply_crop_rotate(img: &RgbaImage, settings: &CropSettings) -> RgbaImage {
             for y in 0..h {
                 for x in 0..w {
                     // Output coords relative to center
-                    let dx = x as f32 - cx;
-                    let dy = y as f32 - cy;
+                    let dx = x as f32 + 0.5 - cx;
+                    let dy = y as f32 + 0.5 - cy;
 
                     // Rotate backwards to find source
                     // x_src = x_dst * cos - y_dst * sin
@@ -721,53 +693,9 @@ fn apply_crop_rotate(img: &RgbaImage, settings: &CropSettings) -> RgbaImage {
         }
     }
 
-    // Explicit Rect Crop
-    if let Some(rect) = &settings.rect {
-        // Validation: rect should be within 0..1
-        let rx = clamp(rect.x, 0.0, 1.0);
-        let ry = clamp(rect.y, 0.0, 1.0);
-        let rw = clamp(rect.width, 0.0, 1.0 - rx); // Ensure validation fits in bounds
-        let rh = clamp(rect.height, 0.0, 1.0 - ry);
-
-        if rw > 0.0 && rh > 0.0 {
-            let (w, h) = result.dimensions();
-            let x = (w as f32 * rx).round() as u32;
-            let y = (h as f32 * ry).round() as u32;
-            let new_w = max(1, (w as f32 * rw).round() as u32);
-            let new_h = max(1, (h as f32 * rh).round() as u32);
-
-            // Re-check bounds to avoid OOB due to rounding
-            let x = x.min(w - 1);
-            let y = y.min(h - 1);
-            let new_w = new_w.min(w - x);
-            let new_h = new_h.min(h - y);
-
-            result = image::imageops::crop_imm(&result, x, y, new_w, new_h).to_image();
-        }
-    }
-    // Fallback to Aspect Ratio Crop if no explicit rect
-    else if let Some(ar) = settings.aspect_ratio {
-        if ar > 0.0 {
-            let (w, h) = result.dimensions();
-            let current_ratio = w as f32 / h as f32;
-
-            if (current_ratio - ar).abs() > 1e-3 {
-                let (new_w, new_h) = if current_ratio > ar {
-                    // Too wide, crop width
-                    let nw = (h as f32 * ar).round() as u32;
-                    (nw, h)
-                } else {
-                    // Too tall, crop height
-                    let nh = (w as f32 / ar).round() as u32;
-                    (w, nh)
-                };
-
-                let x = (w - new_w) / 2;
-                let y = (h - new_h) / 2;
-
-                result = image::imageops::crop_imm(&result, x, y, new_w, new_h).to_image();
-            }
-        }
+    let (x, y, w, h) = crop_region(result.width(), result.height(), settings);
+    if (w, h) != result.dimensions() {
+        result = image::imageops::crop_imm(&result, x, y, w, h).to_image();
     }
 
     result
@@ -789,9 +717,9 @@ fn apply_lens_distortion(img: &RgbaImage, settings: &LensDistortionSettings) -> 
 
     // We iterate over OUTPUT pixels (straight image) and map to INPUT pixels (distorted source)
     for y in 0..height {
-        let v = y as f32 / h_f32;
+        let v = (y as f32 + 0.5) / h_f32;
         for x in 0..width {
-            let u = x as f32 / w_f32;
+            let u = (x as f32 + 0.5) / w_f32;
 
             // Distort UV
             // r^2 = x^2 + y^2 (relative to center)
@@ -3245,6 +3173,57 @@ mod tests {
                 (out[x * 4] as i32 - data[mirrored * 4] as i32).abs() <= 1,
                 "x={x}"
             );
+        }
+    }
+
+    #[test]
+    fn crop_region_supports_ratio_and_rect() {
+        let ratio = CropSettings {
+            aspect_ratio: Some(1.0),
+            ..Default::default()
+        };
+        assert_eq!(crop_region(300, 200, &ratio), (50, 0, 200, 200));
+        assert_eq!(crop_region(200, 300, &ratio), (0, 50, 200, 200));
+        let rect = CropSettings {
+            rect: Some(CropRect {
+                x: 0.5,
+                y: 0.25,
+                width: 0.9,
+                height: 0.5,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(crop_region(100, 100, &rect), (50, 25, 50, 50));
+        assert_eq!(
+            crop_region(100, 80, &CropSettings::default()),
+            (0, 0, 100, 80)
+        );
+    }
+
+    #[test]
+    fn crop_accepts_both_spellings_of_aspect_ratio() {
+        for json in [r#"{"aspect_ratio":1.5}"#, r#"{"aspectRatio":1.5}"#] {
+            let crop: CropSettings = serde_json::from_str(json).unwrap();
+            assert_eq!(crop.aspect_ratio, Some(1.5));
+        }
+    }
+
+    #[test]
+    fn tiled_geometry_matches_the_preview() {
+        let data = gradient(300, 200);
+        let adjustments = QuickFixAdjustments {
+            crop: Some(CropSettings {
+                rotation: Some(3.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (tiled, _, _) = final_render_tiled(&data, 300, 200, &adjustments, None).unwrap();
+        let (preview, _, _, _) =
+            process_frame_internal(&mut data.clone(), 300, 200, &adjustments, None).unwrap();
+        let center = (100 * 300 + 150) * 4;
+        for i in center..center + 40 {
+            assert!(tiled[i].abs_diff(preview[i]) <= 1);
         }
     }
 }

@@ -75,6 +75,8 @@ pub fn calculate_opaque_crop_rect(rotation_deg: f32, width: f32, height: f32) ->
 #[serde(rename_all = "camelCase")]
 pub struct CropSettings {
     pub rotation: Option<f32>,
+    // The TypeScript interface documents the snake_case spelling.
+    #[serde(alias = "aspect_ratio")]
     pub aspect_ratio: Option<f32>,
     pub rect: Option<CropRect>,
 }
@@ -668,11 +670,19 @@ impl QuickFixRenderer {
 
         let source_id = options.as_ref().and_then(|o| o.source_id.as_deref());
 
-        let frame = self
-            .renderer
-            .render(data, width, height, &adjustments, source_id)
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let frame = match self.crop_for_gpu(data, width, height, &adjustments).await? {
+            Some((data, width, height, effects)) => {
+                self.renderer
+                    .render(&data, width, height, &effects, None)
+                    .await
+            }
+            None => {
+                self.renderer
+                    .render(data, width, height, &adjustments, source_id)
+                    .await
+            }
+        }
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
         Ok(FrameResult {
             data: frame.data,
@@ -708,11 +718,19 @@ impl QuickFixRenderer {
         let adjustments: QuickFixAdjustments = serde_wasm_bindgen::from_value(adjustments)?;
         // source_id not supported in simple render_to_canvas yet or need options?
         // For now pass None.
-        self.renderer
-            .render_to_canvas(data, width, height, &adjustments, &canvas, None)
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        Ok(())
+        match self.crop_for_gpu(data, width, height, &adjustments).await? {
+            Some((data, width, height, effects)) => {
+                self.renderer
+                    .render_to_canvas(&data, width, height, &effects, &canvas, None)
+                    .await
+            }
+            None => {
+                self.renderer
+                    .render_to_canvas(data, width, height, &adjustments, &canvas, None)
+                    .await
+            }
+        }
+        .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     pub async fn final_render(
@@ -740,6 +758,56 @@ impl QuickFixRenderer {
             height: h,
             histogram,
         })
+    }
+}
+
+impl QuickFixRenderer {
+    /// The GPU backends always draw at the size of their input, which would
+    /// stretch a cropped photo. This applies geometry and crop first and returns
+    /// the cropped pixels with the adjustments that are left to render.
+    async fn crop_for_gpu(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        adjustments: &QuickFixAdjustments,
+    ) -> Result<Option<(Vec<u8>, u32, u32, QuickFixAdjustments)>, JsValue> {
+        let Some(crop) = &adjustments.crop else {
+            return Ok(None);
+        };
+        let region = operations::crop_region(width, height, crop);
+        if self.backend_name == "cpu" || region == (0, 0, width, height) {
+            return Ok(None);
+        }
+
+        let rotates = crop.rotation.is_some_and(|rotation| rotation.abs() > 1e-5);
+        let cropped =
+            if rotates || adjustments.geometry.is_some() || adjustments.distortion.is_some() {
+                let geometry = QuickFixAdjustments {
+                    crop: Some(CropSettings {
+                        rotation: crop.rotation,
+                        ..Default::default()
+                    }),
+                    geometry: adjustments.geometry.clone(),
+                    distortion: adjustments.distortion.clone(),
+                    ..Default::default()
+                };
+                let frame = self
+                    .renderer
+                    .render(data, width, height, &geometry, None)
+                    .await
+                    .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                operations::copy_region(&frame.data, width, region)
+            } else {
+                operations::copy_region(data, width, region)
+            };
+        let effects = QuickFixAdjustments {
+            crop: None,
+            geometry: None,
+            distortion: None,
+            ..adjustments.clone()
+        };
+        Ok(Some((cropped, region.2, region.3, effects)))
     }
 }
 
