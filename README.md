@@ -68,8 +68,10 @@ The documentation will be generated in `docs/ts`.
 ## Feature Flags
 
 - `cpu` (default): Deterministic CPU-based rendering.
-- `webgl2`: WebGL2 backend (future).
-- `webgpu`: WebGPU backend (future).
+- `webgl2`: experimental WebGL2 backend.
+- `webgpu`: experimental WebGPU backend.
+
+The npm package contains the CPU backend only.
 
 ## License
 

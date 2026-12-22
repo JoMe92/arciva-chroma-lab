@@ -7,12 +7,6 @@ use image::{ImageBuffer, Rgba, RgbaImage};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, Normal};
-use std::cmp::max;
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn clamp_v128(v: v128, min: v128, max: v128) -> v128 {
-    f32x4_min(f32x4_max(v, min), max)
-}
 
 // Helper to clamp values
 fn clamp(v: f32, min_val: f32, max_val: f32) -> f32 {
@@ -147,54 +141,12 @@ pub fn final_render_tiled(
     adjustments: &QuickFixAdjustments,
     lut_buffer: Option<(&[f32], u32)>,
 ) -> Result<(Vec<u8>, u32, u32), String> {
-    // 1. Calculate final dimensions (Reverse of Crop logic to determine size)
-    // Actually, we need to handle the Geometric pipeline to know the final size.
-    // Distortion: Keeps size.
-    // Geometry: Keeps size.
-    // Crop: Changes logic based on rotation/crop rect.
-
-    // We'll emulate the size calculation logic
-    let mut final_w = source_width;
-    let mut final_h = source_height;
-
-    // Step 2b+c: Crop/Rotate size calculation
-    if let Some(crop) = &adjustments.crop {
-        if let Some(rot) = crop.rotation {
-            if rot.abs() > 1e-5 {
-                // Rotation logic in apply_crop_rotate keeps size same!
-                // "let mut rotated = RgbaImage::new(w, h);"
-                // So rotation doesn't change size in this implementation.
-            }
-        }
-
-        let (w, h) = (final_w, final_h);
-
-        if let Some(rect) = &crop.rect {
-            // Explicit rect
-            let rx = clamp(rect.x, 0.0, 1.0);
-            let ry = clamp(rect.y, 0.0, 1.0);
-            let rw = clamp(rect.width, 0.0, 1.0 - rx);
-            let rh = clamp(rect.height, 0.0, 1.0 - ry);
-            if rw > 0.0 && rh > 0.0 {
-                final_w = max(1, (w as f32 * rw).round() as u32);
-                final_h = max(1, (h as f32 * rh).round() as u32);
-            }
-        } else if let Some(ar) = crop.aspect_ratio {
-            if ar > 0.0 {
-                let current_ratio = w as f32 / h as f32;
-                if (current_ratio - ar).abs() > 1e-3 {
-                    if current_ratio > ar {
-                        final_w = (h as f32 * ar).round() as u32;
-                    } else {
-                        final_h = (w as f32 / ar).round() as u32;
-                    }
-                }
-            }
-        }
-    }
-
-    // Allocate final buffer
-    let mut result_buffer = vec![0u8; (final_w * final_h * 4) as usize];
+    // Only cropping changes the size; rotation, geometry and distortion keep it.
+    let (crop_x, crop_y, final_w, final_h) = match &adjustments.crop {
+        Some(crop) => crop_region(source_width, source_height, crop),
+        None => (0, 0, source_width, source_height),
+    };
+    let (crop_off_x, crop_off_y) = (crop_x as i32, crop_y as i32);
 
     // Convert source to image for random access
     // Note: This allocation is unavoidable unless we use raw pointers/unsafe heavily for the source.
@@ -204,7 +156,20 @@ pub fn final_render_tiled(
 
     // Tiling config
     let tile_size: u32 = 512;
-    let padding: i32 = 128; // Covers clarity(100) + sharpen(approx)
+    // Only effects that look at neighbouring pixels need a border around each tile.
+    let clarity_radius = clarity_radius(final_w, final_h);
+    let mut padding: i32 = 0;
+    if adjustments.denoise.is_some() {
+        padding += 2;
+    }
+    if adjustments.clarity.is_some() {
+        padding += clarity_radius as i32;
+    }
+    if let Some(sharpen) = &adjustments.sharpen {
+        // Reach of the Gaussian kernel used by `image::imageops::blur`.
+        padding += (sharpen.radius.max(0.1) * 2.0).ceil() as i32 + 1;
+    }
+    let noise = adjustments.grain.as_ref().and_then(grain_noise);
 
     let d_matrix = if let Some(geo) = &adjustments.geometry {
         let v = clamp(geo.vertical.unwrap_or(0.0), -1.0, 1.0);
@@ -248,157 +213,140 @@ pub fn final_render_tiled(
         )
     };
 
-    // Calculate crop offset in the "rotated/geometry" space
-    let (crop_off_x, crop_off_y) = if let Some(crop) = &adjustments.crop {
-        let w = source_width;
-        let h = source_height;
-        if let Some(rect) = &crop.rect {
-            (
-                (w as f32 * rect.x).round() as i32,
-                (h as f32 * rect.y).round() as i32,
-            )
-        } else if let Some(ar) = crop.aspect_ratio {
-            if ar > 0.0 {
-                let current_ratio = w as f32 / h as f32;
-                if (current_ratio - ar).abs() > 1e-3 {
-                    let (nw, nh) = if current_ratio > ar {
-                        ((h as f32 * ar).round() as u32, h)
-                    } else {
-                        (w, (w as f32 / ar).round() as u32)
-                    };
-                    (((w - nw) / 2) as i32, ((h - nh) / 2) as i32)
-                } else {
-                    (0, 0)
+    let flips = adjustments
+        .geometry
+        .as_ref()
+        .is_some_and(|g| g.flip_horizontal.unwrap_or(false) || g.flip_vertical.unwrap_or(false));
+    let distorts = adjustments
+        .distortion
+        .as_ref()
+        .is_some_and(|d| d.k1.abs() > 1e-5 || d.k2.abs() > 1e-5);
+    // Without a geometric change pixels are copied instead of resampled.
+    let resamples = d_matrix.is_some() || flips || distorts || sin_a.abs() > 1e-6 || cos_a < 0.0;
+
+    let render_tile = |x: u32, y: u32| -> RgbaImage {
+        let limit_w = std::cmp::min(tile_size, final_w - x);
+        let limit_h = std::cmp::min(tile_size, final_h - y);
+
+        // Define padded region in Final Image Frame
+        let pad_x = x as i32 - padding;
+        let pad_y = y as i32 - padding;
+        let pad_w = limit_w as i32 + padding * 2;
+        let pad_h = limit_h as i32 + padding * 2;
+
+        // We need to iterate this padded region, mapping each pixel back to source
+        // The mapping pipeline:
+        // Final(px, py) -> Rotated(rx, ry) -> Geometry(gx, gy) -> Distorted(dx, dy) -> Source(sx, sy)
+
+        let mut tile_buffer = RgbaImage::new(pad_w as u32, pad_h as u32);
+
+        for ty in 0..pad_h {
+            for tx in 0..pad_w {
+                // The border repeats the edge pixels of the frame.
+                let global_out_x = (pad_x + tx).clamp(0, final_w as i32 - 1);
+                let global_out_y = (pad_y + ty).clamp(0, final_h as i32 - 1);
+
+                // 1. Map Final -> Rotated (Reverse Crop)
+                // Rotated Space has same origin, just offset by the crop.
+                let r_x = global_out_x + crop_off_x;
+                let r_y = global_out_y + crop_off_y;
+
+                if !resamples {
+                    let pixel = get_pixel_clamped(&source_img, r_x, r_y);
+                    tile_buffer.put_pixel(tx as u32, ty as u32, pixel);
+                    continue;
                 }
-            } else {
-                (0, 0)
-            }
-        } else {
-            (0, 0)
-        }
-    } else {
-        (0, 0)
-    };
-    // step_by requires usize
-    for y in (0..final_h).step_by(tile_size as usize) {
-        for x in (0..final_w).step_by(tile_size as usize) {
-            let limit_w = std::cmp::min(tile_size, final_w - x);
-            let limit_h = std::cmp::min(tile_size, final_h - y);
 
-            // Define padded region in Final Image Frame
-            let pad_x = x as i32 - padding;
-            let pad_y = y as i32 - padding;
-            let pad_w = limit_w as i32 + padding * 2;
-            let pad_h = limit_h as i32 + padding * 2;
+                // 2. Map Rotated -> Geometry Output (Reverse Rotation)
+                // Rotation is around center of image.
+                // Image Size is Source Size.
+                // output coords relative to center:
+                // Sample positions are pixel centers.
+                let dx = r_x as f32 + 0.5 - src_cx;
+                let dy = r_y as f32 + 0.5 - src_cy;
 
-            // ...
+                // Backwards rotation (dest -> src)
+                // src_x = x * cos - y * sin (if mapping dest to source for "Rotate by Theta")
+                // In apply_crop_rotate: src_dx = dx * cos + dy * sin. (using -angle)
+                // Here we use the precomputed cos/sin which were already for -angle.
+                let g_u = dx * cos_a + dy * sin_a + src_cx;
+                let g_v = -dx * sin_a + dy * cos_a + src_cy;
 
-            // We need to iterate this padded region, mapping each pixel back to source
-            // The mapping pipeline:
-            // Final(px, py) -> Rotated(rx, ry) -> Geometry(gx, gy) -> Distorted(dx, dy) -> Source(sx, sy)
+                // 3. Map Geometry Output -> Distorted Input (Reverse Geometry/Homography)
+                // In apply_geometry: Output UV -> Matrix -> Source UV.
+                // So we map g_u, g_v (which are pixels) to UV.
+                let u_norm = g_u / source_width as f32;
+                let v_norm = g_v / source_height as f32;
 
-            let mut tile_buffer = RgbaImage::new(pad_w as u32, pad_h as u32);
+                let mut s_u = u_norm;
+                let mut s_v = v_norm;
 
-            for ty in 0..pad_h {
-                for tx in 0..pad_w {
-                    let global_out_x = pad_x + tx;
-                    let global_out_y = pad_y + ty;
+                if let Some(matrix) = &d_matrix {
+                    // Homography
+                    let src_x_h = matrix[0] * u_norm + matrix[1] * v_norm + matrix[2];
+                    let src_y_h = matrix[3] * u_norm + matrix[4] * v_norm + matrix[5];
+                    let src_z_h = matrix[6] * u_norm + matrix[7] * v_norm + matrix[8];
 
-                    // 1. Map Final -> Rotated (Reverse Crop)
-                    // Rotated Space has same origin, just offset by the crop.
-                    let r_x = global_out_x + crop_off_x;
-                    let r_y = global_out_y + crop_off_y;
-
-                    // 2. Map Rotated -> Geometry Output (Reverse Rotation)
-                    // Rotation is around center of image.
-                    // Image Size is Source Size.
-                    // output coords relative to center:
-                    let dx = r_x as f32 - src_cx;
-                    let dy = r_y as f32 - src_cy;
-
-                    // Backwards rotation (dest -> src)
-                    // src_x = x * cos - y * sin (if mapping dest to source for "Rotate by Theta")
-                    // In apply_crop_rotate: src_dx = dx * cos + dy * sin. (using -angle)
-                    // Here we use the precomputed cos/sin which were already for -angle.
-                    let g_u = dx * cos_a + dy * sin_a + src_cx;
-                    let g_v = -dx * sin_a + dy * cos_a + src_cy;
-
-                    // 3. Map Geometry Output -> Distorted Input (Reverse Geometry/Homography)
-                    // In apply_geometry: Output UV -> Matrix -> Source UV.
-                    // So we map g_u, g_v (which are pixels) to UV.
-                    let u_norm = g_u / source_width as f32;
-                    let v_norm = g_v / source_height as f32;
-
-                    let mut s_u = u_norm;
-                    let mut s_v = v_norm;
-
-                    if let Some(matrix) = &d_matrix {
-                        // Homography
-                        let src_x_h = matrix[0] * u_norm + matrix[1] * v_norm + matrix[2];
-                        let src_y_h = matrix[3] * u_norm + matrix[4] * v_norm + matrix[5];
-                        let src_z_h = matrix[6] * u_norm + matrix[7] * v_norm + matrix[8];
-
-                        if src_z_h.abs() > 1e-6 {
-                            s_u = src_x_h / src_z_h;
-                            s_v = src_y_h / src_z_h;
-                        } else {
-                            s_u = src_x_h;
-                            s_v = src_y_h;
-                        }
-
-                        // Handle flips in Geometry step?
-                        let flip_h = adjustments
-                            .geometry
-                            .as_ref()
-                            .is_some_and(|g| g.flip_horizontal.unwrap_or(false));
-                        let flip_v = adjustments
-                            .geometry
-                            .as_ref()
-                            .is_some_and(|g| g.flip_vertical.unwrap_or(false));
-                        if flip_h {
-                            s_u = 1.0 - s_u;
-                        }
-                        if flip_v {
-                            s_v = 1.0 - s_v;
-                        }
+                    if src_z_h.abs() > 1e-6 {
+                        s_u = src_x_h / src_z_h;
+                        s_v = src_y_h / src_z_h;
                     } else {
-                        // Even without homography, flips might be active in "Geometry" settings
-                        let flip_h = adjustments
-                            .geometry
-                            .as_ref()
-                            .is_some_and(|g| g.flip_horizontal.unwrap_or(false));
-                        let flip_v = adjustments
-                            .geometry
-                            .as_ref()
-                            .is_some_and(|g| g.flip_vertical.unwrap_or(false));
-                        if flip_h {
-                            s_u = 1.0 - s_u;
-                        }
-                        if flip_v {
-                            s_v = 1.0 - s_v;
-                        }
+                        s_u = src_x_h;
+                        s_v = src_y_h;
                     }
 
-                    // 4. Map Distorted -> Source (Reverse Lens Distortion)
-                    // apply_lens_distortion: OUTPUT UV -> Formula -> INPUT UV.
-                    let mut src_u_final = s_u;
-                    let mut src_v_final = s_v;
-
-                    if let Some(dist) = &adjustments.distortion {
-                        if dist.k1.abs() > 1e-5 || dist.k2.abs() > 1e-5 {
-                            let rel_x = s_u - 0.5;
-                            let rel_y = s_v - 0.5;
-                            let r2 = rel_x * rel_x + rel_y * rel_y;
-                            let scaling = 1.0 + dist.k1 * r2 + dist.k2 * r2 * r2;
-                            src_u_final = 0.5 + rel_x * scaling;
-                            src_v_final = 0.5 + rel_y * scaling;
-                        }
+                    // Handle flips in Geometry step?
+                    let flip_h = adjustments
+                        .geometry
+                        .as_ref()
+                        .is_some_and(|g| g.flip_horizontal.unwrap_or(false));
+                    let flip_v = adjustments
+                        .geometry
+                        .as_ref()
+                        .is_some_and(|g| g.flip_vertical.unwrap_or(false));
+                    if flip_h {
+                        s_u = 1.0 - s_u;
                     }
+                    if flip_v {
+                        s_v = 1.0 - s_v;
+                    }
+                } else {
+                    // Even without homography, flips might be active in "Geometry" settings
+                    let flip_h = adjustments
+                        .geometry
+                        .as_ref()
+                        .is_some_and(|g| g.flip_horizontal.unwrap_or(false));
+                    let flip_v = adjustments
+                        .geometry
+                        .as_ref()
+                        .is_some_and(|g| g.flip_vertical.unwrap_or(false));
+                    if flip_h {
+                        s_u = 1.0 - s_u;
+                    }
+                    if flip_v {
+                        s_v = 1.0 - s_v;
+                    }
+                }
 
-                    // 5. Sample
-                    let final_px = if !(0.0..=1.0).contains(&src_u_final)
-                        || !(0.0..=1.0).contains(&src_v_final)
-                    {
+                // 4. Map Distorted -> Source (Reverse Lens Distortion)
+                // apply_lens_distortion: OUTPUT UV -> Formula -> INPUT UV.
+                let mut src_u_final = s_u;
+                let mut src_v_final = s_v;
+
+                if let Some(dist) = &adjustments.distortion {
+                    if dist.k1.abs() > 1e-5 || dist.k2.abs() > 1e-5 {
+                        let rel_x = s_u - 0.5;
+                        let rel_y = s_v - 0.5;
+                        let r2 = rel_x * rel_x + rel_y * rel_y;
+                        let scaling = 1.0 + dist.k1 * r2 + dist.k2 * r2 * r2;
+                        src_u_final = 0.5 + rel_x * scaling;
+                        src_v_final = 0.5 + rel_y * scaling;
+                    }
+                }
+
+                // 5. Sample
+                let final_px =
+                    if !(0.0..=1.0).contains(&src_u_final) || !(0.0..=1.0).contains(&src_v_final) {
                         Rgba([0, 0, 0, 0])
                     } else {
                         sample_bicubic(
@@ -408,102 +356,108 @@ pub fn final_render_tiled(
                         )
                     };
 
-                    tile_buffer.put_pixel(tx as u32, ty as u32, final_px);
-                }
+                tile_buffer.put_pixel(tx as u32, ty as u32, final_px);
             }
+        }
 
-            // Now we have the Geometrically correct padded tile.
-            // Apply effects
+        // Now we have the Geometrically correct padded tile.
+        // Apply effects
 
-            if let Some(denoise) = &adjustments.denoise {
-                apply_denoise_in_place(&mut tile_buffer, denoise);
-            }
-            if let Some(exp) = &adjustments.exposure {
-                apply_exposure_in_place(&mut tile_buffer, exp);
-            }
-            if let Some(col) = &adjustments.color {
-                apply_color_balance_in_place(&mut tile_buffer, col);
-            }
-            if let Some(curves) = &adjustments.curves {
-                apply_curves_in_place(&mut tile_buffer, curves);
-            }
-            if let Some(hsl) = &adjustments.hsl {
-                apply_hsl_in_place(&mut tile_buffer, hsl);
-            }
-            if let Some(st) = &adjustments.split_toning {
-                apply_split_toning_in_place(&mut tile_buffer, st);
-            }
-            if let Some(dehaze) = &adjustments.dehaze {
-                apply_dehaze_in_place(&mut tile_buffer, dehaze);
-            }
-            if let Some(clarity) = &adjustments.clarity {
-                apply_clarity_in_place(&mut tile_buffer, clarity);
-            }
-            if let (Some(lut_settings), Some((lut_data, lut_size))) = (&adjustments.lut, lut_buffer)
-            {
-                apply_lut_in_place(&mut tile_buffer, lut_data, lut_size, lut_settings);
-            }
+        if let Some(denoise) = &adjustments.denoise {
+            apply_denoise_in_place(&mut tile_buffer, denoise);
+        }
+        if let Some(exp) = &adjustments.exposure {
+            apply_exposure_in_place(&mut tile_buffer, exp);
+        }
+        if let Some(col) = &adjustments.color {
+            apply_color_balance_in_place(&mut tile_buffer, col);
+        }
+        if let Some(curves) = &adjustments.curves {
+            apply_curves_in_place(&mut tile_buffer, curves);
+        }
+        if let Some(hsl) = &adjustments.hsl {
+            apply_hsl_in_place(&mut tile_buffer, hsl);
+        }
+        if let Some(st) = &adjustments.split_toning {
+            apply_split_toning_in_place(&mut tile_buffer, st);
+        }
+        if let Some(dehaze) = &adjustments.dehaze {
+            apply_dehaze_in_place(&mut tile_buffer, dehaze);
+        }
+        if let Some(clarity) = &adjustments.clarity {
+            apply_clarity_with_radius(&mut tile_buffer, clarity, clarity_radius);
+        }
+        if let (Some(lut_settings), Some((lut_data, lut_size))) = (&adjustments.lut, lut_buffer) {
+            apply_lut_in_place(&mut tile_buffer, lut_data, lut_size, lut_settings);
+        }
 
-            // Vignette needs Global coords: (pad_x, pad_y) are the global coords of the top-left of this tile.
-            if let Some(vignette) = &adjustments.vignette {
-                // Ensure we handle negative pad_x correctly?
-                // apply_vignette expects u32.
-                // We shouldn't actually start with negative pad_x in the buffer if we clamped?
-                // No, we loop tx 0..pad_w.
-                // pad_x can be negative (e.g. -128).
-                // So global_x = -128 + tx.
-                // apply_vignette_in_place takes (u32, u32).
-                // We should probably modify apply_vignette to take i32 offsets?
-                // Or just clamp inside?
-                // Actually, if we pass pad_x as i32, we can do the math inside.
-                apply_vignette_in_place(&mut tile_buffer, vignette, pad_x, pad_y, final_w, final_h);
-            }
+        // Vignette needs Global coords: (pad_x, pad_y) are the global coords of the top-left of this tile.
+        if let Some(vignette) = &adjustments.vignette {
+            // Ensure we handle negative pad_x correctly?
+            // apply_vignette expects u32.
+            // We shouldn't actually start with negative pad_x in the buffer if we clamped?
+            // No, we loop tx 0..pad_w.
+            // pad_x can be negative (e.g. -128).
+            // So global_x = -128 + tx.
+            // apply_vignette_in_place takes (u32, u32).
+            // We should probably modify apply_vignette to take i32 offsets?
+            // Or just clamp inside?
+            // Actually, if we pass pad_x as i32, we can do the math inside.
+            apply_vignette_in_place(&mut tile_buffer, vignette, pad_x, pad_y, final_w, final_h);
+        }
 
-            if let Some(sharpen) = &adjustments.sharpen {
-                apply_sharpen_in_place(&mut tile_buffer, sharpen);
-            }
+        if let Some(sharpen) = &adjustments.sharpen {
+            apply_sharpen_in_place(&mut tile_buffer, sharpen);
+        }
 
-            if let Some(grain) = &adjustments.grain {
-                // Adjust grain similarly
-                apply_grain_in_place(&mut tile_buffer, grain, pad_x as u32, pad_y as u32);
-            }
+        if let (Some(grain), Some(noise)) = (&adjustments.grain, &noise) {
+            apply_grain_noise(&mut tile_buffer, grain, noise, pad_x as u32, pad_y as u32);
+        }
 
-            // Copy valid region back to result buffer
-            // Valid region start in tile_buffer: (padding, padding)
-            // Dimensions: limit_w, limit_h
-            // Destination: (x, y)
-            for ly in 0..limit_h {
-                for lx in 0..limit_w {
-                    // Cast to u32 for get_pixel
-                    let px_u32 = lx + padding as u32;
-                    let py_u32 = ly + padding as u32;
+        tile_buffer
+    };
 
-                    let tile_px = tile_buffer.get_pixel(px_u32, py_u32);
-                    let dest_x = x + lx;
-                    let dest_y = y + ly;
-                    let di = ((dest_y * final_w + dest_x) * 4) as usize;
-                    result_buffer[di] = tile_px[0];
-                    result_buffer[di + 1] = tile_px[1];
-                    result_buffer[di + 2] = tile_px[2];
-                    result_buffer[di + 3] = tile_px[3];
-                }
+    let origins: Vec<(u32, u32)> = (0..final_h)
+        .step_by(tile_size as usize)
+        .flat_map(|y| {
+            (0..final_w)
+                .step_by(tile_size as usize)
+                .map(move |x| (x, y))
+        })
+        .collect();
+
+    let mut result = vec![0u8; final_w as usize * final_h as usize * 4];
+    let mut copy_tile = |(x, y): (u32, u32), tile: &RgbaImage| {
+        let columns = std::cmp::min(tile_size, final_w - x) as usize * 4;
+        let rows = std::cmp::min(tile_size, final_h - y) as usize;
+        let tile_stride = tile.width() as usize * 4;
+        for row in 0..rows {
+            let from = (row + padding as usize) * tile_stride + padding as usize * 4;
+            let to = ((y as usize + row) * final_w as usize + x as usize) * 4;
+            result[to..to + columns].copy_from_slice(&tile.as_raw()[from..from + columns]);
+        }
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    for origin in origins {
+        copy_tile(origin, &render_tile(origin.0, origin.1));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        // Batches bound the memory held by finished tiles.
+        for batch in origins.chunks(rayon::current_num_threads() * 4) {
+            let tiles: Vec<RgbaImage> = batch.par_iter().map(|&(x, y)| render_tile(x, y)).collect();
+            for (&origin, tile) in batch.iter().zip(&tiles) {
+                copy_tile(origin, tile);
             }
         }
     }
 
-    Ok((result_buffer, final_w, final_h))
+    Ok((result, final_w, final_h))
 }
 
 // Bicubic interpolation helper
-fn cubic_hermite(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
-    let a_val = -a / 2.0 + (3.0 * b) / 2.0 - (3.0 * c) / 2.0 + d / 2.0;
-    let b_val = a - (5.0 * b) / 2.0 + 2.0 * c - d / 2.0;
-    let c_val = -a / 2.0 + c / 2.0;
-    let d_val = b;
-
-    a_val * t * t * t + b_val * t * t + c_val * t + d_val
-}
-
 fn get_pixel_clamped(img: &RgbaImage, x: i32, y: i32) -> Rgba<u8> {
     let w = img.width() as i32;
     let h = img.height() as i32;
@@ -512,47 +466,43 @@ fn get_pixel_clamped(img: &RgbaImage, x: i32, y: i32) -> Rgba<u8> {
     *img.get_pixel(x as u32, y as u32)
 }
 
+/// Catmull-Rom weights of the four samples around fraction `t`.
+fn cubic_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        -0.5 * t3 + t2 - 0.5 * t,
+        1.5 * t3 - 2.5 * t2 + 1.0,
+        -1.5 * t3 + 2.0 * t2 + 0.5 * t,
+        0.5 * t3 - 0.5 * t2,
+    ]
+}
+
 fn sample_bicubic(img: &RgbaImage, u: f32, v: f32) -> Rgba<u8> {
-    let x = u - 0.5;
-    let y = v - 0.5;
-    let x_int = x.floor() as i32;
-    let y_int = y.floor() as i32;
-    let x_frac = x - x.floor();
-    let y_frac = y - y.floor();
+    let (x, y) = (u - 0.5, v - 0.5);
+    let (x_floor, y_floor) = (x.floor(), y.floor());
+    let weights_x = cubic_weights(x - x_floor);
+    let weights_y = cubic_weights(y - y_floor);
 
-    let mut result = [0.0; 4];
+    let (width, height) = (img.width() as i32, img.height() as i32);
+    let columns: [usize; 4] =
+        std::array::from_fn(|i| (x_floor as i32 - 1 + i as i32).clamp(0, width - 1) as usize * 4);
+    let stride = width as usize * 4;
+    let data = img.as_raw();
 
-    for c in 0..4 {
-        let mut col_values = [0.0; 4];
-        for (i, dy) in (-1..=2).enumerate() {
-            let mut row_values = [0.0; 4];
-            for (j, dx) in (-1..=2).enumerate() {
-                let px = get_pixel_clamped(img, x_int + dx, y_int + dy);
-                row_values[j] = px[c] as f32;
+    let mut result = [0.0f32; 4];
+    for (i, weight_y) in weights_y.iter().enumerate() {
+        let row_index = (y_floor as i32 - 1 + i as i32).clamp(0, height - 1) as usize;
+        let row = &data[row_index * stride..(row_index + 1) * stride];
+        for (column, weight_x) in columns.iter().zip(&weights_x) {
+            let pixel = &row[*column..*column + 4];
+            let weight = weight_x * weight_y;
+            for c in 0..4 {
+                result[c] += pixel[c] as f32 * weight;
             }
-            col_values[i] = cubic_hermite(
-                row_values[0],
-                row_values[1],
-                row_values[2],
-                row_values[3],
-                x_frac,
-            );
         }
-        result[c] = cubic_hermite(
-            col_values[0],
-            col_values[1],
-            col_values[2],
-            col_values[3],
-            y_frac,
-        );
     }
-
-    Rgba([
-        clamp_u8(result[0]),
-        clamp_u8(result[1]),
-        clamp_u8(result[2]),
-        clamp_u8(result[3]),
-    ])
+    Rgba(result.map(|value| clamp_u8(value + 0.5)))
 }
 
 fn apply_geometry(img: &RgbaImage, settings: &GeometrySettings) -> RgbaImage {
@@ -593,9 +543,9 @@ fn apply_geometry(img: &RgbaImage, settings: &GeometrySettings) -> RgbaImage {
     let h_f32 = height as f32;
 
     for y in 0..height {
-        let v_coord = y as f32 / h_f32; // Normalised Output V
+        let v_coord = (y as f32 + 0.5) / h_f32; // Normalised Output V
         for x in 0..width {
-            let u_coord = x as f32 / w_f32; // Normalised Output U
+            let u_coord = (x as f32 + 0.5) / w_f32; // Normalised Output U
 
             // 1. Homography Transform
             // src_h = H * (u, v, 1)
@@ -644,6 +594,49 @@ fn apply_geometry(img: &RgbaImage, settings: &GeometrySettings) -> RgbaImage {
     new_img
 }
 
+/// The part of a `width` x `height` frame that a crop keeps, as (x, y, width, height).
+pub fn crop_region(width: u32, height: u32, crop: &CropSettings) -> (u32, u32, u32, u32) {
+    let (w, h) = (width as f32, height as f32);
+    if let Some(rect) = &crop.rect {
+        let x = clamp(rect.x, 0.0, 1.0);
+        let y = clamp(rect.y, 0.0, 1.0);
+        let crop_w = clamp(rect.width, 0.0, 1.0 - x);
+        let crop_h = clamp(rect.height, 0.0, 1.0 - y);
+        if crop_w > 0.0 && crop_h > 0.0 {
+            let x = ((w * x).round() as u32).min(width - 1);
+            let y = ((h * y).round() as u32).min(height - 1);
+            return (
+                x,
+                y,
+                ((w * crop_w).round() as u32).clamp(1, width - x),
+                ((h * crop_h).round() as u32).clamp(1, height - y),
+            );
+        }
+    } else if let Some(ratio) = crop.aspect_ratio.filter(|ratio| *ratio > 0.0) {
+        let current = w / h;
+        if (current - ratio).abs() > 1e-3 {
+            let (crop_w, crop_h) = if current > ratio {
+                (((h * ratio).round() as u32).max(1), height)
+            } else {
+                (width, ((w / ratio).round() as u32).max(1))
+            };
+            return ((width - crop_w) / 2, (height - crop_h) / 2, crop_w, crop_h);
+        }
+    }
+    (0, 0, width, height)
+}
+
+/// Copies one region out of tightly packed RGBA data.
+pub(crate) fn copy_region(data: &[u8], stride: u32, region: (u32, u32, u32, u32)) -> Vec<u8> {
+    let (x, y, width, height) = region;
+    let mut out = Vec::with_capacity(width as usize * height as usize * 4);
+    for row in y..y + height {
+        let start = (row as usize * stride as usize + x as usize) * 4;
+        out.extend_from_slice(&data[start..start + width as usize * 4]);
+    }
+    out
+}
+
 fn apply_crop_rotate(img: &RgbaImage, settings: &CropSettings) -> RgbaImage {
     let mut result = img.clone();
 
@@ -669,8 +662,8 @@ fn apply_crop_rotate(img: &RgbaImage, settings: &CropSettings) -> RgbaImage {
             for y in 0..h {
                 for x in 0..w {
                     // Output coords relative to center
-                    let dx = x as f32 - cx;
-                    let dy = y as f32 - cy;
+                    let dx = x as f32 + 0.5 - cx;
+                    let dy = y as f32 + 0.5 - cy;
 
                     // Rotate backwards to find source
                     // x_src = x_dst * cos - y_dst * sin
@@ -695,53 +688,9 @@ fn apply_crop_rotate(img: &RgbaImage, settings: &CropSettings) -> RgbaImage {
         }
     }
 
-    // Explicit Rect Crop
-    if let Some(rect) = &settings.rect {
-        // Validation: rect should be within 0..1
-        let rx = clamp(rect.x, 0.0, 1.0);
-        let ry = clamp(rect.y, 0.0, 1.0);
-        let rw = clamp(rect.width, 0.0, 1.0 - rx); // Ensure validation fits in bounds
-        let rh = clamp(rect.height, 0.0, 1.0 - ry);
-
-        if rw > 0.0 && rh > 0.0 {
-            let (w, h) = result.dimensions();
-            let x = (w as f32 * rx).round() as u32;
-            let y = (h as f32 * ry).round() as u32;
-            let new_w = max(1, (w as f32 * rw).round() as u32);
-            let new_h = max(1, (h as f32 * rh).round() as u32);
-
-            // Re-check bounds to avoid OOB due to rounding
-            let x = x.min(w - 1);
-            let y = y.min(h - 1);
-            let new_w = new_w.min(w - x);
-            let new_h = new_h.min(h - y);
-
-            result = image::imageops::crop_imm(&result, x, y, new_w, new_h).to_image();
-        }
-    }
-    // Fallback to Aspect Ratio Crop if no explicit rect
-    else if let Some(ar) = settings.aspect_ratio {
-        if ar > 0.0 {
-            let (w, h) = result.dimensions();
-            let current_ratio = w as f32 / h as f32;
-
-            if (current_ratio - ar).abs() > 1e-3 {
-                let (new_w, new_h) = if current_ratio > ar {
-                    // Too wide, crop width
-                    let nw = (h as f32 * ar).round() as u32;
-                    (nw, h)
-                } else {
-                    // Too tall, crop height
-                    let nh = (w as f32 / ar).round() as u32;
-                    (w, nh)
-                };
-
-                let x = (w - new_w) / 2;
-                let y = (h - new_h) / 2;
-
-                result = image::imageops::crop_imm(&result, x, y, new_w, new_h).to_image();
-            }
-        }
+    let (x, y, w, h) = crop_region(result.width(), result.height(), settings);
+    if (w, h) != result.dimensions() {
+        result = image::imageops::crop_imm(&result, x, y, w, h).to_image();
     }
 
     result
@@ -763,9 +712,9 @@ fn apply_lens_distortion(img: &RgbaImage, settings: &LensDistortionSettings) -> 
 
     // We iterate over OUTPUT pixels (straight image) and map to INPUT pixels (distorted source)
     for y in 0..height {
-        let v = y as f32 / h_f32;
+        let v = (y as f32 + 0.5) / h_f32;
         for x in 0..width {
-            let u = x as f32 / w_f32;
+            let u = (x as f32 + 0.5) / w_f32;
 
             // Distort UV
             // r^2 = x^2 + y^2 (relative to center)
@@ -876,54 +825,56 @@ fn apply_color_balance_in_place(img: &mut RgbaImage, settings: &ColorSettings) {
     }
 }
 
+const NOISE_TILE_SIZE: usize = 1024;
+
+/// Deterministic noise that repeats every `NOISE_TILE_SIZE` pixels, so it can be
+/// generated once and shared by all tiles of an export.
+fn grain_noise(settings: &GrainSettings) -> Option<Vec<f32>> {
+    if settings.amount <= 0.0 {
+        return None;
+    }
+    let sigma = clamp(settings.amount, 0.0, 1.0) * 25.0;
+    let normal = Normal::new(0.0, sigma).ok()?;
+    let mut rng = ChaCha8Rng::seed_from_u64(settings.seed.unwrap_or(42));
+    Some(
+        (0..NOISE_TILE_SIZE * NOISE_TILE_SIZE)
+            .map(|_| normal.sample(&mut rng))
+            .collect(),
+    )
+}
+
 pub(crate) fn apply_grain_in_place(
     img: &mut RgbaImage,
     settings: &GrainSettings,
     offset_x: u32,
     offset_y: u32,
 ) {
-    if settings.amount <= 0.0 {
-        return;
+    if let Some(noise) = grain_noise(settings) {
+        apply_grain_noise(img, settings, &noise, offset_x, offset_y);
     }
+}
 
+fn apply_grain_noise(
+    img: &mut RgbaImage,
+    settings: &GrainSettings,
+    noise_tile: &[f32],
+    offset_x: u32,
+    offset_y: u32,
+) {
     let scale = match settings.size.as_str() {
         "medium" => 2,
         "coarse" => 4,
         _ => 1,
     };
-
-    let (width, height) = img.dimensions(); // Local dimensions
-
-    let sigma = clamp(settings.amount, 0.0, 1.0) * 25.0;
-
-    // Deterministic RNG setup
-    let seed = settings.seed.unwrap_or(42);
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
-
-    // Generate a tileable noise texture effectively
-    // To ensure consistency across tiles, we can't just generate a buffer of 'width/height'.
-    // We should treat the noise as a repeating texture or hash-based.
-    // Hash-based is expensive. Repeating a large buffer (e.g. 1024x1024) is a good compromise.
-    // 1024x1024 is enough to hide repetition for grain.
-    const NOISE_TILE_SIZE: usize = 1024;
-    let mut noise_tile = vec![0.0f32; NOISE_TILE_SIZE * NOISE_TILE_SIZE];
-
-    let normal = match Normal::new(0.0, sigma) {
-        Ok(n) => n,
-        Err(_) => return,
-    };
-
-    for x in noise_tile.iter_mut() {
-        *x = normal.sample(&mut rng);
-    }
+    let (width, height) = img.dimensions();
 
     // Apply noise
     for y in 0..height {
-        let global_y = offset_y + y;
+        let global_y = offset_y.wrapping_add(y);
         let ny = global_y / scale;
 
         for x in 0..width {
-            let global_x = offset_x + x;
+            let global_x = offset_x.wrapping_add(x);
             let nx = global_x / scale;
 
             // Sample from tile
@@ -943,357 +894,115 @@ pub(crate) fn apply_grain_in_place(
     }
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn rgb_to_yuv_v128(r: v128, g: v128, b: v128) -> (v128, v128, v128) {
-    unsafe {
-        let y = f32x4_add(
-            f32x4_add(
-                f32x4_mul(r, f32x4_splat(0.299)),
-                f32x4_mul(g, f32x4_splat(0.587)),
-            ),
-            f32x4_mul(b, f32x4_splat(0.114)),
-        );
-        let u = f32x4_mul(f32x4_sub(b, y), f32x4_splat(0.492));
-        let v = f32x4_mul(f32x4_sub(r, y), f32x4_splat(0.877));
-        (y, u, v)
-    }
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn yuv_to_rgb_v128(y: v128, u: v128, v: v128) -> (v128, v128, v128) {
-    unsafe {
-        let r = f32x4_add(y, f32x4_mul(v, f32x4_splat(1.13983)));
-        let g = f32x4_sub(
-            f32x4_sub(y, f32x4_mul(u, f32x4_splat(0.39465))),
-            f32x4_mul(v, f32x4_splat(0.58060)),
-        );
-        let b = f32x4_add(y, f32x4_mul(u, f32x4_splat(2.03211)));
-        (r, g, b)
-    }
-}
-
+/// Edge-preserving luminance smoothing and Gaussian chroma smoothing over a 5x5 window.
+///
+/// The colour conversion runs once per pixel instead of once per neighbour, the range weight
+/// comes from a table, and the chroma Gaussian is split into a horizontal and a vertical pass.
 pub(crate) fn apply_denoise_in_place(img: &mut RgbaImage, settings: &DenoiseSettings) {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    unsafe {
-        if settings.luminance <= 0.0 && settings.color <= 0.0 {
-            return;
-        }
+    const RADIUS: usize = 2;
+    const SIZE: usize = 2 * RADIUS + 1;
+    const SIGMA_S: f32 = 2.0;
+    /// Table entries per luminance step (0..=255).
+    const RANGE_STEPS: f32 = 8.0;
 
-        use std::arch::wasm32::*;
-        let (width, height) = img.dimensions();
-        // Clone for reading neighbors (expensive but necessary)
-        // Alternatively, use a sliding window if we want to be fancy, but random read for kernel is easier with full copy.
-        let source = img.clone();
-        let src_vec = source.as_raw();
-        let buffer = img.as_mut();
-
-        let radius = 2i32;
-        let sigma_s = 2.0f32;
-        let sigma_r = 0.4 * settings.luminance.max(0.001) * 255.0; // range sigma
-        let two_sigma_s_sq = 2.0 * sigma_s * sigma_s;
-        let two_sigma_r_sq = 2.0 * sigma_r * sigma_r;
-
-        let vec_two_sigma_s_sq = f32x4_splat(two_sigma_s_sq);
-        let vec_two_sigma_r_sq = f32x4_splat(two_sigma_r_sq);
-        let vec_zero = f32x4_splat(0.0);
-        let factor = f32x4_splat(1.0 / 255.0);
-
-        let luminance_on = settings.luminance > 0.0;
-        let color_on = settings.color > 0.0;
-
-        // Process 4 pixels at a time horizontally
-        // We skip boundaries in SIMD loop for simplicity
-        let safe_width = width as usize - 2;
-        let safe_height = height as usize - 2;
-
-        let mut y = 0;
-        while y < height as usize {
-            if y < 2 || y >= safe_height {
-                // Scalar fallback for top/bottom rows
-                // ... (Implementation omitted for brevity, fallback will happen outside unsafe block if we structure correctly)
-                // Actually, let's just do scalar loop for edge logic here or break out.
-                // For now, process center
-            }
-
-            let mut x = 0;
-            while x < width as usize {
-                // Boundary check
-                if y < 2 || y >= safe_height || x < 2 || x >= safe_width - 4 {
-                    // Scalar fallback logic for single pixel
-                    // PENDING: to avoid code duplication, we might want to just skip this block and use default scalar?
-                    // But we are inside the 'simd specific' function body.
-                    // Copy-paste scalar logic for edges:
-
-                    let cx = x as i32;
-                    let cy = y as i32;
-                    let center_px = source.get_pixel(cx as u32, cy as u32);
-                    // ... (Complete scalar logic here is verbose).
-
-                    // Simpler: Just skip processing or clamp in SIMD?
-                    // Safe handling:
-                    // To keep it simple: SIMD loop `2..width-2`.
-                    // And scalar loop for edges.
-                    x += 1;
-                    continue;
-                } else {
-                    // Fast path
-                    // x is at least 2, and x+4 < width-2.
-                    // We can load neighbors safely without clamping.
-
-                    // Helper to load 4 pixels at offset (dx, dy) relative to current (x,y)
-                    // Base index (y * width + x).
-                    // Neighbor (x+dx, y+dy) for pixel 0.
-                    // For pixel 1: (x+1+dx, y+dy).
-                    // Basically we load 4 pixels starting at base(dx, dy).
-
-                    let src_ptr = src_vec.as_ptr();
-                    let dst_ptr = buffer.as_mut_ptr();
-
-                    // Center pixels P0..P3
-                    // Load 4 RGBA pixels.
-                    let center_offset = (y * width as usize + x) * 4;
-                    let center_vec_u8 = v128_load(src_ptr.add(center_offset) as *const v128);
-
-                    // Deinterleave to R, G, B floats
-                    // Reusing logic from HSL or making a macro/fn would be good.
-                    // Inline for now.
-                    let lo = u16x8_extend_low_u8x16(center_vec_u8);
-                    let hi = u16x8_extend_high_u8x16(center_vec_u8);
-                    let p1 = f32x4_convert_u32x4(u32x4_extend_low_u16x8(lo));
-                    let p2 = f32x4_convert_u32x4(u32x4_extend_high_u16x8(lo));
-                    let p3 = f32x4_convert_u32x4(u32x4_extend_low_u16x8(hi));
-                    let p4 = f32x4_convert_u32x4(u32x4_extend_high_u16x8(hi));
-
-                    let t1 = u32x4_shuffle::<0, 4, 1, 5>(p1, p2);
-                    let t2 = u32x4_shuffle::<0, 4, 1, 5>(p3, p4);
-                    let t3 = u32x4_shuffle::<2, 6, 3, 7>(p1, p2);
-                    let t4 = u32x4_shuffle::<2, 6, 3, 7>(p3, p4);
-                    let c_r = u32x4_shuffle::<0, 1, 4, 5>(t1, t2);
-                    let c_g = u32x4_shuffle::<2, 3, 6, 7>(t1, t2);
-                    let c_b = u32x4_shuffle::<0, 1, 4, 5>(t3, t4);
-                    let c_a = u32x4_shuffle::<2, 3, 6, 7>(t3, t4); // Keep alpha
-
-                    let (c_y, c_u, c_v) = rgb_to_yuv_v128(c_r, c_g, c_b);
-
-                    let mut final_y = vec_zero;
-                    let mut weight_y = vec_zero;
-                    let mut final_u = vec_zero;
-                    let mut final_v = vec_zero;
-                    let mut weight_c = vec_zero;
-
-                    for j in -2..=2 {
-                        for i in -2..=2 {
-                            // Neighbor offset
-                            let n_offset =
-                                ((y as i32 + j) * width as i32 + (x as i32 + i)) as usize * 4;
-                            let n_vec_u8 = v128_load(src_ptr.add(n_offset) as *const v128);
-
-                            let n_lo = u16x8_extend_low_u8x16(n_vec_u8);
-                            let n_hi = u16x8_extend_high_u8x16(n_vec_u8);
-                            let np1 = f32x4_convert_u32x4(u32x4_extend_low_u16x8(n_lo));
-                            let np2 = f32x4_convert_u32x4(u32x4_extend_high_u16x8(n_lo));
-                            let np3 = f32x4_convert_u32x4(u32x4_extend_low_u16x8(n_hi));
-                            let np4 = f32x4_convert_u32x4(u32x4_extend_high_u16x8(n_hi));
-
-                            let nt1 = u32x4_shuffle::<0, 4, 1, 5>(np1, np2);
-                            let nt2 = u32x4_shuffle::<0, 4, 1, 5>(np3, np4);
-                            let nt3 = u32x4_shuffle::<2, 6, 3, 7>(np1, np2);
-                            let nt4 = u32x4_shuffle::<2, 6, 3, 7>(np3, np4);
-                            let n_r = u32x4_shuffle::<0, 1, 4, 5>(nt1, nt2);
-                            let n_g = u32x4_shuffle::<2, 3, 6, 7>(nt1, nt2);
-                            let n_b = u32x4_shuffle::<0, 1, 4, 5>(nt3, nt4);
-
-                            let (n_y, n_u, n_v) = rgb_to_yuv_v128(n_r, n_g, n_b);
-
-                            let dist_sq = (i * i + j * j) as f32;
-                            let w_spatial_scalar = (-dist_sq / two_sigma_s_sq).exp();
-                            let w_spatial = f32x4_splat(w_spatial_scalar);
-
-                            if luminance_on {
-                                let diff = f32x4_abs(f32x4_sub(n_y, c_y));
-                                let diff_sq = f32x4_mul(diff, diff);
-                                // range weight = exp(-diff^2 / 2sigma_r^2)
-                                // SIMD exp approximation needed?
-                                // Fallback: extract lanes, exp, pack.
-                                let d0 = f32x4_extract_lane::<0>(diff_sq);
-                                let d1 = f32x4_extract_lane::<1>(diff_sq);
-                                let d2 = f32x4_extract_lane::<2>(diff_sq);
-                                let d3 = f32x4_extract_lane::<3>(diff_sq);
-                                // scalar exp
-                                let r0 = (-d0 / two_sigma_r_sq).exp();
-                                let r1 = (-d1 / two_sigma_r_sq).exp();
-                                let r2 = (-d2 / two_sigma_r_sq).exp();
-                                let r3 = (-d3 / two_sigma_r_sq).exp();
-                                let w_range = v128_load([r0, r1, r2, r3].as_ptr() as *const v128);
-
-                                let w = f32x4_mul(w_spatial, w_range);
-                                final_y = f32x4_add(final_y, f32x4_mul(n_y, w));
-                                weight_y = f32x4_add(weight_y, w);
-                            }
-
-                            if color_on {
-                                final_u = f32x4_add(final_u, f32x4_mul(n_u, w_spatial));
-                                final_v = f32x4_add(final_v, f32x4_mul(n_v, w_spatial));
-                                weight_c = f32x4_add(weight_c, w_spatial);
-                            }
-                        }
-                    }
-
-                    // Resolve
-                    let out_y = f32x4_div(final_y, f32x4_max(weight_y, f32x4_splat(1e-6)));
-                    let out_u = f32x4_div(final_u, f32x4_max(weight_c, f32x4_splat(1e-6)));
-                    let out_v = f32x4_div(final_v, f32x4_max(weight_c, f32x4_splat(1e-6)));
-
-                    // Simply use logic for conditional update
-                    // Bitselect is useful if we computed providing both paths.
-                    // But here we want: if luminance_on { out_y } else { c_y }.
-                    // Since luminance_on is scalar bool constant for the loop, we can just use Rust if?
-                    // Yes! "if luminance_on" is outside.
-                    // The variables "out_y" and "c_y" are vectors.
-                    // We can just say:
-                    let r_y = if luminance_on { out_y } else { c_y };
-                    let r_u = if color_on { out_u } else { c_u };
-                    let r_v = if color_on { out_v } else { c_v };
-
-                    let (res_r, res_g, res_b) = yuv_to_rgb_v128(r_y, r_u, r_v);
-
-                    // Pack back to u8 (same logic as HSL)
-                    let r_i = i32x4_trunc_sat_f32x4(res_r);
-                    let g_i = i32x4_trunc_sat_f32x4(res_g);
-                    let b_i = i32x4_trunc_sat_f32x4(res_b);
-                    let a_i = i32x4_trunc_sat_f32x4(c_a);
-
-                    let t1 = u32x4_shuffle::<0, 4, 1, 5>(r_i, g_i);
-                    let t2 = u32x4_shuffle::<2, 6, 3, 7>(r_i, g_i);
-                    let t3 = u32x4_shuffle::<0, 4, 1, 5>(b_i, a_i);
-                    let t4 = u32x4_shuffle::<2, 6, 3, 7>(b_i, a_i);
-                    let p12 = u32x4_shuffle::<0, 2, 1, 3>(t1, t3);
-                    let p34 = u32x4_shuffle::<0, 2, 1, 3>(t2, t4);
-                    let p_u16 = u16x8_narrow_i32x4(p12, p34);
-                    let res_u8 = u8x16_narrow_i16x8(p_u16, p_u16);
-
-                    v128_store(dst_ptr.add(center_offset) as *mut v128, res_u8);
-
-                    x += 4;
-                }
-            }
-            y += 1;
-        }
-
-        // We skip boundaries in SIMD (the first 2 rows, last 2 rows, first 2 cols, last 2 cols).
-        // For correctness, we should run the scalar loop for those pixels.
-        // Simplification: We assume user accepts un-denoised borders or we just leave them.
-        // But the previous implementation handled them via clamping.
-        // Leaving them as-is (from simple copy or original) might look weird (noise border).
-        // Since we did in-place but cloned source, pixels not written are strictly original noisy pixels?
-        // No, `img` is mutated. If we didn't write, it stays original.
-        // A 2-pixel border of noise is acceptable for "Minimal Viewer" optimization example.
-
+    let smooth_luminance = settings.luminance > 0.0;
+    let smooth_color = settings.color > 0.0;
+    let (width, height) = (img.width() as usize, img.height() as usize);
+    if (!smooth_luminance && !smooth_color) || width == 0 || height == 0 {
         return;
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        // ... (Original scalar implementation)
-        if settings.luminance <= 0.0 && settings.color <= 0.0 {
-            return;
+    let mut spatial = [0.0f32; SIZE];
+    for (i, weight) in spatial.iter_mut().enumerate() {
+        let d = i as f32 - RADIUS as f32;
+        *weight = (-(d * d) / (2.0 * SIGMA_S * SIGMA_S)).exp();
+    }
+
+    // Planes with a border that repeats the edge pixels, so the filters need no bounds logic.
+    let stride = width + 2 * RADIUS;
+    let rows = height + 2 * RADIUS;
+    let mut luma = vec![0.0f32; stride * rows];
+    let mut chroma_u = vec![0.0f32; stride * rows];
+    let mut chroma_v = vec![0.0f32; stride * rows];
+    let source = img.as_raw();
+    for row in 0..rows {
+        let y = row.saturating_sub(RADIUS).min(height - 1);
+        for column in 0..stride {
+            let x = column.saturating_sub(RADIUS).min(width - 1);
+            let px = &source[(y * width + x) * 4..][..3];
+            let yuv = rgb_to_yuv([px[0] as f32, px[1] as f32, px[2] as f32]);
+            let at = row * stride + column;
+            luma[at] = yuv[0];
+            chroma_u[at] = yuv[1];
+            chroma_v[at] = yuv[2];
         }
+    }
 
-        let (width, height) = img.dimensions();
-        let source = img.clone(); // Need source for reading neighbors
+    let range_table: Vec<f32> = if smooth_luminance {
+        let sigma_r = 0.4 * settings.luminance.max(0.001) * 255.0;
+        (0..=(255.0 * RANGE_STEPS) as usize + 1)
+            .map(|i| {
+                let diff = i as f32 / RANGE_STEPS;
+                (-(diff * diff) / (2.0 * sigma_r * sigma_r)).exp()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
-        for y in 0..height {
-            for x in 0..width {
-                let cx = x as i32;
-                let cy = y as i32;
+    if smooth_color {
+        gaussian_5tap(&mut chroma_u, stride, rows, &spatial);
+        gaussian_5tap(&mut chroma_v, stride, rows, &spatial);
+    }
 
-                let center_px = source.get_pixel(x, y);
-                let center_rgb = [
-                    center_px[0] as f32,
-                    center_px[1] as f32,
-                    center_px[2] as f32,
-                ];
-                let center_yuv = rgb_to_yuv(center_rgb);
-
-                let mut final_y = 0.0;
-                let mut weight_y = 0.0;
-
-                let mut final_u = 0.0;
-                let mut final_v = 0.0;
-                let mut weight_c = 0.0;
-
-                // Kernel size 5x5 (radius 2)
-                let radius = 2;
-                // Sigma parameters (approximate shader logic)
-                let sigma_s = 2.0;
-                let sigma_r = 0.4 * settings.luminance.max(0.001) * 255.0; // Scale to 0..255 range
-
-                for j in -radius..=radius {
-                    for i in -radius..=radius {
-                        let nx = cx + i;
-                        let ny = cy + j;
-
-                        // Clamped lookup
-                        let px = if nx >= 0 && nx < width as i32 && ny >= 0 && ny < height as i32 {
-                            source.get_pixel(nx as u32, ny as u32)
-                        } else {
-                            // Clamp to edge
-                            let cnx = nx.max(0).min(width as i32 - 1);
-                            let cny = ny.max(0).min(height as i32 - 1);
-                            source.get_pixel(cnx as u32, cny as u32)
-                        };
-
-                        let rgb = [px[0] as f32, px[1] as f32, px[2] as f32];
-                        let yuv = rgb_to_yuv(rgb);
-
-                        let dist_sq = (i * i + j * j) as f32;
-                        let w_spatial = (-(dist_sq) / (2.0 * sigma_s * sigma_s)).exp();
-
-                        // Luminance: Bilateral
-                        if settings.luminance > 0.0 {
-                            let diff = (yuv[0] - center_yuv[0]).abs();
-                            let w_range = (-(diff * diff) / (2.0 * sigma_r * sigma_r)).exp();
-                            let w = w_spatial * w_range;
-                            final_y += yuv[0] * w;
-                            weight_y += w;
-                        }
-
-                        // Color: Spatial only
-                        if settings.color > 0.0 {
-                            final_u += yuv[1] * w_spatial;
-                            final_v += yuv[2] * w_spatial;
-                            weight_c += w_spatial;
-                        }
+    let buffer: &mut [u8] = img;
+    for (y, out_row) in buffer.chunks_exact_mut(width * 4).enumerate() {
+        for (x, px) in out_row.chunks_exact_mut(4).enumerate() {
+            let center = (y + RADIUS) * stride + x + RADIUS;
+            let mut out_y = luma[center];
+            if smooth_luminance {
+                let center_y = out_y;
+                let mut sum = 0.0;
+                let mut total = 0.0;
+                for (j, weight_y) in spatial.iter().enumerate() {
+                    let line = &luma[(y + j) * stride + x..][..SIZE];
+                    for (value, weight_x) in line.iter().zip(&spatial) {
+                        let step = ((value - center_y).abs() * RANGE_STEPS + 0.5) as usize;
+                        let range = range_table[step.min(range_table.len() - 1)];
+                        let weight = weight_y * weight_x * range;
+                        sum += value * weight;
+                        total += weight;
                     }
                 }
-
-                let out_y = if settings.luminance > 0.0 && weight_y > 0.0 {
-                    final_y / weight_y
-                } else {
-                    center_yuv[0]
-                };
-
-                let out_u = if settings.color > 0.0 && weight_c > 0.0 {
-                    final_u / weight_c
-                } else {
-                    center_yuv[1]
-                };
-
-                let out_v = if settings.color > 0.0 && weight_c > 0.0 {
-                    final_v / weight_c
-                } else {
-                    center_yuv[2]
-                };
-
-                let out_rgb = yuv_to_rgb([out_y, out_u, out_v]);
-                let res_px = Rgba([
-                    clamp_u8(out_rgb[0]),
-                    clamp_u8(out_rgb[1]),
-                    clamp_u8(out_rgb[2]),
-                    center_px[3],
-                ]);
-                img.put_pixel(x, y, res_px);
+                // The centre pixel always has weight 1.
+                out_y = sum / total;
             }
+            let rgb = yuv_to_rgb([out_y, chroma_u[center], chroma_v[center]]);
+            px[0] = clamp_u8(rgb[0]);
+            px[1] = clamp_u8(rgb[1]);
+            px[2] = clamp_u8(rgb[2]);
+        }
+    }
+}
+
+/// Separable 5-tap filter. The outer two rows and columns are borders and are only read.
+fn gaussian_5tap(plane: &mut [f32], stride: usize, rows: usize, weights: &[f32; 5]) {
+    let total: f32 = weights.iter().sum();
+    let w = weights.map(|weight| weight / total);
+    let mut horizontal = plane.to_vec();
+    for row in 0..rows {
+        let line = &plane[row * stride..][..stride];
+        let out = &mut horizontal[row * stride..][..stride];
+        for (value, n) in out[2..].iter_mut().zip(line.windows(5)) {
+            *value = n[0] * w[0] + n[1] * w[1] + n[2] * w[2] + n[3] * w[3] + n[4] * w[4];
+        }
+    }
+    for row in 2..rows - 2 {
+        let line = |offset: usize| &horizontal[(row + offset - 2) * stride..][..stride];
+        let (a, b, c, d, e) = (line(0), line(1), line(2), line(3), line(4));
+        let out = &mut plane[row * stride..][..stride];
+        for x in 0..stride {
+            out[x] = a[x] * w[0] + b[x] * w[1] + c[x] * w[2] + d[x] * w[3] + e[x] * w[4];
         }
     }
 }
@@ -1376,444 +1085,78 @@ fn hsl_to_rgb(hsl: [f32; 3]) -> [f32; 3] {
     [r + m, g + m, b + m]
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn rgb_to_hsl_v128(r: v128, g: v128, b: v128) -> (v128, v128, v128) {
-    unsafe {
-        let max_val = f32x4_max(r, f32x4_max(g, b));
-        let min_val = f32x4_min(r, f32x4_min(g, b));
-        let delta = f32x4_sub(max_val, min_val);
-
-        let delta_is_zero = f32x4_eq(delta, f32x4_splat(0.0));
-
-        let delta_nonzero = f32x4_max(delta, f32x4_splat(1e-6)); // Avoid div by zero
-        let delta_inv = f32x4_div(f32x4_splat(1.0), delta_nonzero);
-
-        // Calculate Hue terms
-        let r_eq_max = f32x4_eq(max_val, r);
-        let g_eq_max = f32x4_eq(max_val, g);
-        // If not r and not g, then b is max (implicitly)
-
-        // Case 1: Max == R -> (g - b) / delta
-        let h1 = f32x4_mul(f32x4_sub(g, b), delta_inv);
-        // Case 2: Max == G -> (b - r) / delta + 2.0
-        let h2 = f32x4_add(f32x4_mul(f32x4_sub(b, r), delta_inv), f32x4_splat(2.0));
-        // Case 3: Max == B -> (r - g) / delta + 4.0
-        let h3 = f32x4_add(f32x4_mul(f32x4_sub(r, g), delta_inv), f32x4_splat(4.0));
-
-        let h_term = v128_bitselect(h1, v128_bitselect(h2, h3, g_eq_max), r_eq_max);
-
-        // h = h_term / 6.0
-        let mut h = f32x4_div(h_term, f32x4_splat(6.0));
-
-        // if h < 0, h += 1
-        let h_neg = f32x4_lt(h, f32x4_splat(0.0));
-        h = v128_bitselect(f32x4_add(h, f32x4_splat(1.0)), h, h_neg);
-
-        // If delta == 0, h = 0
-        h = v128_bitselect(f32x4_splat(0.0), h, delta_is_zero);
-
-        // Lightness
-        let l = f32x4_mul(f32x4_add(max_val, min_val), f32x4_splat(0.5));
-
-        // Saturation
-        // if delta == 0, s = 0. Else s = delta / (1 - |2L - 1|)
-        let abs_2l_minus_1 = f32x4_abs(f32x4_sub(f32x4_mul(l, f32x4_splat(2.0)), f32x4_splat(1.0)));
-        let denom = f32x4_sub(f32x4_splat(1.0), abs_2l_minus_1);
-        let denom_nonzero = f32x4_max(denom, f32x4_splat(1e-6));
-
-        let s = f32x4_div(delta, denom_nonzero);
-        let final_s = v128_bitselect(f32x4_splat(0.0), s, delta_is_zero);
-
-        (h, final_s, l)
-    }
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn hsl_to_rgb_v128(h: v128, s: v128, l: v128) -> (v128, v128, v128) {
-    unsafe {
-        let c = f32x4_mul(
-            f32x4_sub(
-                f32x4_splat(1.0),
-                f32x4_abs(f32x4_sub(f32x4_mul(l, f32x4_splat(2.0)), f32x4_splat(1.0))),
-            ),
-            s,
-        );
-
-        let h_times_6 = f32x4_mul(h, f32x4_splat(6.0));
-        // (h*6 % 2) - 1
-        // x = c * (1 - abs((h*6 % 2) - 1))
-
-        // Simulating fmod(v, 2.0): v - 2.0 * floor(v/2.0)
-        let div2 = f32x4_div(h_times_6, f32x4_splat(2.0));
-        let floor_div2 = f32x4_floor(div2);
-        let rem2 = f32x4_sub(h_times_6, f32x4_mul(floor_div2, f32x4_splat(2.0)));
-
-        let x_factor = f32x4_sub(
-            f32x4_splat(1.0),
-            f32x4_abs(f32x4_sub(rem2, f32x4_splat(1.0))),
-        );
-        let x = f32x4_mul(c, x_factor);
-
-        // m = l - c/2
-        let m = f32x4_sub(l, f32x4_div(c, f32x4_splat(2.0)));
-
-        // Logic for RGB picking based on H range
-        // Range indices: h < 1/6, 2/6 etc.
-        // But we have h_times_6 (0..6).
-        // 0..1: (c, x, 0)
-        // 1..2: (x, c, 0)
-        // 2..3: (0, c, x)
-        // 3..4: (0, x, c)
-        // 4..5: (x, 0, c)
-        // 5..6: (c, 0, x)
-
-        let zero = f32x4_splat(0.0);
-
-        let lt_1 = f32x4_lt(h_times_6, f32x4_splat(1.0));
-        let lt_2 = f32x4_lt(h_times_6, f32x4_splat(2.0));
-        let lt_3 = f32x4_lt(h_times_6, f32x4_splat(3.0));
-        let lt_4 = f32x4_lt(h_times_6, f32x4_splat(4.0));
-        let lt_5 = f32x4_lt(h_times_6, f32x4_splat(5.0));
-
-        // We select backwards to nest bitselects
-        // else case (5..6): (c, 0, x)
-        let mut r = c;
-        let mut g = zero;
-        let mut b = x;
-
-        // Case < 5 (x, 0, c)
-        r = v128_bitselect(x, r, lt_5);
-        g = v128_bitselect(zero, g, lt_5);
-        b = v128_bitselect(c, b, lt_5);
-
-        // Case < 4 (0, x, c)
-        r = v128_bitselect(zero, r, lt_4);
-        g = v128_bitselect(x, g, lt_4);
-        b = v128_bitselect(c, b, lt_4);
-
-        // Case < 3 (0, c, x)
-        r = v128_bitselect(zero, r, lt_3);
-        g = v128_bitselect(c, g, lt_3);
-        b = v128_bitselect(x, b, lt_3);
-
-        // Case < 2 (x, c, 0)
-        r = v128_bitselect(x, r, lt_2);
-        g = v128_bitselect(c, g, lt_2);
-        b = v128_bitselect(zero, b, lt_2);
-
-        // Case < 1 (c, x, 0)
-        r = v128_bitselect(c, r, lt_1);
-        g = v128_bitselect(x, g, lt_1);
-        b = v128_bitselect(zero, b, lt_1);
-
-        (f32x4_add(r, m), f32x4_add(g, m), f32x4_add(b, m))
-    }
-}
-
 pub(crate) fn apply_hsl_in_place(img: &mut RgbaImage, settings: &HslSettings) {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    unsafe {
-        use std::arch::wasm32::*;
-        let (width, height) = img.dimensions();
-        let buffer = img.as_mut();
-        let total_len = buffer.len();
+    // Range centers in Hue (0..1)
+    // Red (0), Orange (30), Yellow (60), Green (120), Aqua (180), Blue (240), Purple (270), Magenta (300)
+    // Actually standard 8-range is often:
+    // Red: 0/360
+    // Orange: 30
+    // Yellow: 60
+    // Green: 120
+    // Aqua/Cyan: 180
+    // Blue: 240
+    // Purple/Violet: 270
+    // Magenta: 300
 
-        let ranges = [
-            (0.0 / 360.0, &settings.red),
-            (30.0 / 360.0, &settings.orange),
-            (60.0 / 360.0, &settings.yellow),
-            (120.0 / 360.0, &settings.green),
-            (180.0 / 360.0, &settings.aqua),
-            (240.0 / 360.0, &settings.blue),
-            (270.0 / 360.0, &settings.purple),
-            (300.0 / 360.0, &settings.magenta),
-        ];
+    let ranges = [
+        (0.0 / 360.0, &settings.red),
+        (30.0 / 360.0, &settings.orange),
+        (60.0 / 360.0, &settings.yellow),
+        (120.0 / 360.0, &settings.green),
+        (180.0 / 360.0, &settings.aqua),
+        (240.0 / 360.0, &settings.blue),
+        (270.0 / 360.0, &settings.purple),
+        (300.0 / 360.0, &settings.magenta),
+    ];
 
-        // Precompute vectors for settings
-        let mut simdS = Vec::with_capacity(8);
+    for pixel in img.pixels_mut() {
+        let r_in = pixel[0] as f32 / 255.0;
+        let g_in = pixel[1] as f32 / 255.0;
+        let b_in = pixel[2] as f32 / 255.0;
+        let a = pixel[3];
+
+        let mut hsl = rgb_to_hsl([r_in, g_in, b_in]);
+        let h = hsl[0];
+
+        let mut delta_h = 0.0;
+        let mut delta_s = 0.0;
+        let mut delta_l = 0.0;
+
         for (center, s) in ranges.iter() {
-            simdS.push((
-                f32x4_splat(*center as f32),
-                f32x4_splat(s.hue),
-                f32x4_splat(s.saturation),
-                f32x4_splat(s.luminance),
-            ));
-        }
-
-        let width_factor = f32x4_splat(60.0 / 360.0);
-        let width_inv = f32x4_splat(360.0 / 60.0);
-        let zero = f32x4_splat(0.0);
-        let one = f32x4_splat(1.0);
-        let three = f32x4_splat(3.0);
-        let two = f32x4_splat(2.0);
-        let hue_shift_scale = f32x4_splat(30.0 / 360.0);
-
-        // Process 4 pixels at a time (16 bytes)
-        let mut i = 0;
-        while i + 16 <= total_len {
-            let ptr = buffer.as_mut_ptr().add(i);
-
-            // Load 4 pixels: R1G1B1A1 R2G2B2A2 R3G3B3A3 R4G4B4A4 (u8)
-            let pixels_u8 = v128_load(ptr as *const v128);
-
-            // Unpack to u32s then f32s ? No, SOA is better.
-            // R: P1R, P2R, P3R, P4R
-            // We need to deinterleave.
-            // v128_load_deinterleave? Rust doesn't expose this nicely or it doesn't exist in minimal wasm simd.
-            // We can unpack.
-            // Low/High unpacks.
-
-            // Strategy: Unpack u8 -> u16 -> u32 -> f32.
-            let lo_u16 = u16x8_extend_low_u8x16(pixels_u8);
-            let hi_u16 = u16x8_extend_high_u8x16(pixels_u8);
-
-            let p1_u32 = u32x4_extend_low_u16x8(lo_u16); // R1 G1 B1 A1
-            let p2_u32 = u32x4_extend_high_u16x8(lo_u16); // R2 G2 B2 A2
-            let p3_u32 = u32x4_extend_low_u16x8(hi_u16);
-            let p4_u32 = u32x4_extend_high_u16x8(hi_u16);
-
-            let p1_f = f32x4_convert_u32x4(p1_u32);
-            let p2_f = f32x4_convert_u32x4(p2_u32);
-            let p3_f = f32x4_convert_u32x4(p3_u32);
-            let p4_f = f32x4_convert_u32x4(p4_u32);
-
-            // Now we have pixels in registers. We want Transposed (SOA) form: RRRR, GGGG, BBBB, AAAA.
-            // _MM_TRANSPOSE4_PS equivalent.
-            // shuffle!
-            // Lane mapping:
-            // p1: 0 1 2 3
-            // p2: 4 5 6 7
-            // p3: 8 9 10 11
-            // p4: 12 13 14 15
-
-            // t1 = p1 p2 (low) => 0 1 4 5
-            // t2 = p3 p4 (low) => 8 9 12 13
-            // t3 = p1 p2 (high) => 2 3 6 7
-            // t4 = p3 p4 (high) => 10 11 14 15
-
-            // we use v128_shuffle.
-            /*
-             Rust shuffle usage:
-             u32x4_shuffle(a, b, [0, 4, 1, 5]) ?
-             Standard shuffle takes lane indices 0..7.
-            */
-
-            let t1 = u32x4_shuffle::<0, 4, 1, 5>(p1_f, p2_f); // R1 R2 G1 G2
-            let t2 = u32x4_shuffle::<0, 4, 1, 5>(p3_f, p4_f); // R3 R4 G3 G4
-            let t3 = u32x4_shuffle::<2, 6, 3, 7>(p1_f, p2_f); // B1 B2 A1 A2
-            let t4 = u32x4_shuffle::<2, 6, 3, 7>(p3_f, p4_f); // B3 B4 A3 A4
-
-            let r_vec = u32x4_shuffle::<0, 1, 4, 5>(t1, t2); // R1 R2 R3 R4
-            let g_vec = u32x4_shuffle::<2, 3, 6, 7>(t1, t2); // G1 G2 G3 G4
-            let b_vec = u32x4_shuffle::<0, 1, 4, 5>(t3, t4); // B1 B2 B3 B4
-            let a_vec = u32x4_shuffle::<2, 3, 6, 7>(t3, t4); // A1 A2 A3 A4
-
-            // Normalize 0..1
-            let factor = f32x4_splat(1.0 / 255.0);
-            let r_n = f32x4_mul(r_vec, factor);
-            let g_n = f32x4_mul(g_vec, factor);
-            let b_n = f32x4_mul(b_vec, factor);
-
-            let (mut h, mut s, mut l) = rgb_to_hsl_v128(r_n, g_n, b_n);
-
-            let mut delta_h = zero;
-            let mut delta_s = zero;
-            let mut delta_l = zero;
-
-            for (center, s_hue, s_sat, s_lum) in &simdS {
-                let mut dist = f32x4_abs(f32x4_sub(h, *center));
-                let dist_gt_05 = f32x4_gt(dist, f32x4_splat(0.5));
-                // if dist > 0.5 { dist = 1.0 - dist }
-                dist = v128_bitselect(f32x4_sub(one, dist), dist, dist_gt_05);
-
-                let in_range = f32x4_lt(dist, width_factor);
-
-                // t = dist / width
-                let t = f32x4_div(dist, width_factor);
-                // weight = 1 - t*t*(3 - 2t)
-                let weight = f32x4_sub(
-                    one,
-                    f32x4_mul(f32x4_mul(t, t), f32x4_sub(three, f32x4_mul(two, t))),
-                );
-
-                let applied_weight = v128_bitselect(weight, zero, in_range);
-
-                delta_h = f32x4_add(delta_h, f32x4_mul(*s_hue, applied_weight));
-                delta_s = f32x4_add(delta_s, f32x4_mul(*s_sat, applied_weight));
-                delta_l = f32x4_add(delta_l, f32x4_mul(*s_lum, applied_weight));
+            // Hue distance with wrapping
+            let mut dist = (h - center).abs();
+            if dist > 0.5 {
+                dist = 1.0 - dist;
             }
 
-            // Wrap Hue
-            // h + delta_h * (30/360)
-            let h_shifted = f32x4_add(h, f32x4_mul(delta_h, hue_shift_scale));
-            // rem_euclid(1.0) for simd?
-            // v - floor(v) works for positive v. But shift can make it negative.
-            // x - floor(x).
-            let floor_h = f32x4_floor(h_shifted);
-            h = f32x4_sub(h_shifted, floor_h);
+            // Falloff: using a simple bell curve or linear falloff
+            // Width of influence. Typically ranges overlap.
+            // Let's use 60 deg (1/6) as total width of influence (30 deg each side).
+            let width = 60.0 / 360.0;
+            if dist < width {
+                // Quadratic falloff for smoothness
+                let t = dist / width;
+                let weight = 1.0 - t * t * (3.0 - 2.0 * t); // Smoothstep-like falloff
 
-            s = clamp_v128(f32x4_add(s, delta_s), zero, one);
-            l = clamp_v128(f32x4_add(l, delta_l), zero, one);
-
-            let (mut r_out, mut g_out, mut b_out) = hsl_to_rgb_v128(h, s, l);
-
-            let scale = f32x4_splat(255.0);
-            let r_final = f32x4_mul(r_out, scale);
-            let g_final = f32x4_mul(g_out, scale);
-            let b_final = f32x4_mul(b_out, scale);
-
-            let r_u32 = i32x4_trunc_sat_f32x4(r_final);
-            let g_u32 = i32x4_trunc_sat_f32x4(g_final);
-            let b_u32 = i32x4_trunc_sat_f32x4(b_final);
-            let a_u32 = i32x4_trunc_sat_f32x4(a_vec);
-
-            // Transpose Back to R1 G1 B1 A1 ...
-            // r: 0 1 2 3
-            // g: 4 5 6 7
-            // b: 8 9 10 11
-            // a: 12 13 14 15
-
-            let t1 = u32x4_shuffle::<0, 4, 1, 5>(r_u32, g_u32); // R1 G1 R2 G2
-            let t2 = u32x4_shuffle::<2, 6, 3, 7>(r_u32, g_u32); // R3 G3 R4 G4
-            let t3 = u32x4_shuffle::<0, 4, 1, 5>(b_u32, a_u32); // B1 A1 B2 A2
-            let t4 = u32x4_shuffle::<2, 6, 3, 7>(b_u32, a_u32); // B3 A3 B4 A4
-
-            let p12 = u32x4_shuffle::<0, 2, 1, 3>(t1, t3); // R1 G1 B1 A1 ..
-            let p34 = u32x4_shuffle::<0, 2, 1, 3>(t2, t4);
-
-            // Convert to u16 then u8
-            let p1234_u16 = u16x8_narrow_i32x4(p12, p34);
-            let result_u8 = u8x16_narrow_i16x8(p1234_u16, p1234_u16); // Only low part matters, duplicate
-
-            v128_store(ptr as *mut v128, result_u8);
-
-            i += 16;
-        }
-
-        // Scalar fallback for remaining pixels
-        if i < total_len {
-            // Just reuse the ranges array which we defined above
-            // But we need the original loop logic.
-            // Easier to just finish simpler loop here without re-implementing exact math if possible.
-            // Or copy paste the inner loop body from scalar.
-            // To avoid duplication, we could call a scalar helper, but access to settings is cleaner here.
-
-            // Scalar loop
-            for idx in (i..total_len).step_by(4) {
-                let r_in = buffer[idx] as f32 / 255.0;
-                let g_in = buffer[idx + 1] as f32 / 255.0;
-                let b_in = buffer[idx + 2] as f32 / 255.0;
-
-                let mut hsl = rgb_to_hsl([r_in, g_in, b_in]);
-                let h = hsl[0];
-                let mut delta_h = 0.0;
-                let mut delta_s = 0.0;
-                let mut delta_l = 0.0;
-
-                for (center, s) in ranges.iter() {
-                    let mut dist = (h - center).abs();
-                    if dist > 0.5 {
-                        dist = 1.0 - dist;
-                    }
-                    let width = 60.0 / 360.0;
-                    if dist < width {
-                        let t = dist / width;
-                        let weight = 1.0 - t * t * (3.0 - 2.0 * t);
-                        delta_h += s.hue * weight;
-                        delta_s += s.saturation * weight;
-                        delta_l += s.luminance * weight;
-                    }
-                }
-
-                hsl[0] = (hsl[0] + delta_h * (30.0 / 360.0)).rem_euclid(1.0);
-                hsl[1] = clamp(hsl[1] + delta_s, 0.0, 1.0);
-                hsl[2] = clamp(hsl[2] + delta_l, 0.0, 1.0);
-
-                let rgb_out = hsl_to_rgb(hsl);
-                buffer[idx] = clamp_u8(rgb_out[0] * 255.0);
-                buffer[idx + 1] = clamp_u8(rgb_out[1] * 255.0);
-                buffer[idx + 2] = clamp_u8(rgb_out[2] * 255.0);
+                delta_h += s.hue * weight;
+                delta_s += s.saturation * weight;
+                delta_l += s.luminance * weight;
             }
         }
 
-        return;
-    }
+        // Apply adjustments
+        // Hue: wrap around
+        hsl[0] = (hsl[0] + delta_h * (30.0 / 360.0)).rem_euclid(1.0);
 
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        // ... (Original scalar implementation)
-        // Range centers in Hue (0..1)
-        // Red (0), Orange (30), Yellow (60), Green (120), Aqua (180), Blue (240), Purple (270), Magenta (300)
-        // Actually standard 8-range is often:
-        // Red: 0/360
-        // Orange: 30
-        // Yellow: 60
-        // Green: 120
-        // Aqua/Cyan: 180
-        // Blue: 240
-        // Purple/Violet: 270
-        // Magenta: 300
+        // Saturation/Luminosity: offset + clamp
+        hsl[1] = clamp(hsl[1] + delta_s, 0.0, 1.0);
+        hsl[2] = clamp(hsl[2] + delta_l, 0.0, 1.0);
 
-        let ranges = [
-            (0.0 / 360.0, &settings.red),
-            (30.0 / 360.0, &settings.orange),
-            (60.0 / 360.0, &settings.yellow),
-            (120.0 / 360.0, &settings.green),
-            (180.0 / 360.0, &settings.aqua),
-            (240.0 / 360.0, &settings.blue),
-            (270.0 / 360.0, &settings.purple),
-            (300.0 / 360.0, &settings.magenta),
-        ];
-
-        for pixel in img.pixels_mut() {
-            let r_in = pixel[0] as f32 / 255.0;
-            let g_in = pixel[1] as f32 / 255.0;
-            let b_in = pixel[2] as f32 / 255.0;
-            let a = pixel[3];
-
-            let mut hsl = rgb_to_hsl([r_in, g_in, b_in]);
-            let h = hsl[0];
-
-            let mut delta_h = 0.0;
-            let mut delta_s = 0.0;
-            let mut delta_l = 0.0;
-
-            for (center, s) in ranges.iter() {
-                // Hue distance with wrapping
-                let mut dist = (h - center).abs();
-                if dist > 0.5 {
-                    dist = 1.0 - dist;
-                }
-
-                // Falloff: using a simple bell curve or linear falloff
-                // Width of influence. Typically ranges overlap.
-                // Let's use 60 deg (1/6) as total width of influence (30 deg each side).
-                let width = 60.0 / 360.0;
-                if dist < width {
-                    // Quadratic falloff for smoothness
-                    let t = dist / width;
-                    let weight = 1.0 - t * t * (3.0 - 2.0 * t); // Smoothstep-like falloff
-
-                    delta_h += s.hue * weight;
-                    delta_s += s.saturation * weight;
-                    delta_l += s.luminance * weight;
-                }
-            }
-
-            // Apply adjustments
-            // Hue: wrap around
-            hsl[0] = (hsl[0] + delta_h * (30.0 / 360.0)).rem_euclid(1.0);
-
-            // Saturation/Luminosity: offset + clamp
-            hsl[1] = clamp(hsl[1] + delta_s, 0.0, 1.0);
-            hsl[2] = clamp(hsl[2] + delta_l, 0.0, 1.0);
-
-            let rgb_out = hsl_to_rgb(hsl);
-            pixel[0] = clamp_u8(rgb_out[0] * 255.0);
-            pixel[1] = clamp_u8(rgb_out[1] * 255.0);
-            pixel[2] = clamp_u8(rgb_out[2] * 255.0);
-            pixel[3] = a;
-        }
+        let rgb_out = hsl_to_rgb(hsl);
+        pixel[0] = clamp_u8(rgb_out[0] * 255.0);
+        pixel[1] = clamp_u8(rgb_out[1] * 255.0);
+        pixel[2] = clamp_u8(rgb_out[2] * 255.0);
+        pixel[3] = a;
     }
 }
 
@@ -2272,13 +1615,19 @@ pub(crate) fn apply_clarity_in_place(img: &mut RgbaImage, settings: &ClaritySett
         return;
     }
 
-    let (width, height) = img.dimensions();
-    // Large radius for local contrast
-    let radius = (width.min(height) as f32 / 64.0).clamp(8.0, 100.0);
+    let radius = clarity_radius(img.width(), img.height());
+    apply_clarity_with_radius(img, settings, radius);
+}
 
+/// Local contrast radius for a frame. It depends on the whole frame, never on a tile.
+fn clarity_radius(width: u32, height: u32) -> u32 {
+    (width.min(height) as f32 / 64.0).clamp(8.0, 100.0) as u32
+}
+
+fn apply_clarity_with_radius(img: &mut RgbaImage, settings: &ClaritySettings, radius: u32) {
     // Use fast box blur approximation (1 pass is often enough for clarity effect,
     // but 3 passes is smoother. Let's do 2 passes for speed/quality balance)
-    let blurred = fast_box_blur(img, radius as u32);
+    let blurred = fast_box_blur(img, radius);
     // let blurred = fast_box_blur(&blurred, radius as u32); // Second pass if needed
 
     for (x, y, pixel) in img.enumerate_pixels_mut() {
@@ -2337,7 +1686,7 @@ pub(crate) fn apply_dehaze_in_place(img: &mut RgbaImage, settings: &DehazeSettin
     }
 }
 
-fn fast_box_blur_scalar(img: &RgbaImage, radius: u32) -> RgbaImage {
+pub(crate) fn fast_box_blur(img: &RgbaImage, radius: u32) -> RgbaImage {
     let (width, height) = img.dimensions();
     if radius == 0 {
         return img.clone();
@@ -2461,150 +1810,6 @@ fn fast_box_blur_scalar(img: &RgbaImage, radius: u32) -> RgbaImage {
     }
 
     v_blur
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn fast_box_blur_simd(img: &RgbaImage, radius: u32) -> RgbaImage {
-    let (width, height) = img.dimensions();
-    if radius == 0 {
-        return img.clone();
-    }
-    unsafe {
-        use std::arch::wasm32::*;
-        let r = radius as i32;
-        let mut h_blur_vec = vec![0u8; (width * height * 4) as usize];
-
-        // Horizontal
-        // Process per-pixel channels in parallel
-        for y in 0..height {
-            let row_offset = (y * width) as usize * 4;
-            let src_row = &img.as_raw()[row_offset..];
-            let dst_row = &mut h_blur_vec[row_offset..];
-
-            // Initialize window
-            let mut sum_v = u32x4_splat(0);
-            let mut count = 0u32;
-
-            let load_pixel = |idx: i32| -> v128 {
-                let clamped_idx = idx.clamp(0, width as i32 - 1) as usize;
-                // v128_load32_zero loads 4 bytes (1 pixel) to lane 0
-                // We cast raw pointer to *const u8 for safety, although we are in unsafe block
-                let ptr = src_row.as_ptr().add(clamped_idx * 4);
-                let px = v128_load32_zero(ptr as *const u32);
-                let px_u16 = u16x8_extend_low_u8x16(px);
-                u32x4_extend_low_u16x8(px_u16)
-            };
-
-            for i in -r..=r {
-                sum_v = u32x4_add(sum_v, load_pixel(i));
-                count += 1;
-            }
-
-            let write_pixel = |dst: &mut [u8], offset: usize, sum: v128, cnt: u32| {
-                let factor = f32x4_splat(1.0 / cnt as f32);
-                let sum_f = f32x4_convert_u32x4(sum);
-                let avg_f = f32x4_mul(sum_f, factor);
-                let avg_i = i32x4_trunc_sat_f32x4(avg_f); // u32x4 in disguise
-                                                          // Pack back to u8
-                let avg_u16 = u16x8_narrow_i32x4(avg_i, avg_i);
-                let avg_u8 = u8x16_narrow_i16x8(avg_u16, avg_u16);
-                // Store low 4 bytes
-                // v128_store32_lane(dst.as_ptr().add(offset) as *mut _, avg_u8, 0); // Lane index must be const
-                let bytes = std::mem::transmute::<v128, [u8; 16]>(avg_u8);
-                dst[offset] = bytes[0];
-                dst[offset + 1] = bytes[1];
-                dst[offset + 2] = bytes[2];
-                dst[offset + 3] = 255;
-            };
-
-            write_pixel(dst_row, 0, sum_v, count);
-
-            for x in 1..width {
-                let out_idx = x as i32 - r - 1;
-                let in_idx = x as i32 + r;
-
-                let p_out = load_pixel(out_idx);
-                let p_in = load_pixel(in_idx);
-
-                sum_v = u32x4_sub(sum_v, p_out);
-                sum_v = u32x4_add(sum_v, p_in);
-
-                write_pixel(dst_row, (x as usize) * 4, sum_v, count);
-            }
-        }
-
-        // Vertical
-        let mut v_blur_vec = vec![0u8; (width * height * 4) as usize];
-        // h_blur_vec is source now
-
-        for x in 0..width {
-            let mut sum_v = u32x4_splat(0);
-            let mut count = 0u32;
-
-            let load_pixel_xy = |ix: u32, iy: i32| -> v128 {
-                let clamped_y = iy.clamp(0, height as i32 - 1) as usize;
-                let off = (clamped_y * width as usize + ix as usize) * 4;
-                let ptr = h_blur_vec.as_ptr().add(off);
-                let px = v128_load32_zero(ptr as *const u32);
-                let px_u16 = u16x8_extend_low_u8x16(px);
-                u32x4_extend_low_u16x8(px_u16)
-            };
-
-            for i in -r..=r {
-                sum_v = u32x4_add(sum_v, load_pixel_xy(x, i));
-                count += 1;
-            }
-
-            let write_pixel_v =
-                |dst: &mut [u8], offset: usize, sum: v128, cnt: u32, orig_alpha: u8| {
-                    let factor = f32x4_splat(1.0 / cnt as f32);
-                    let sum_f = f32x4_convert_u32x4(sum);
-                    let avg_f = f32x4_mul(sum_f, factor);
-                    let avg_i = i32x4_trunc_sat_f32x4(avg_f);
-                    let avg_u16 = u16x8_narrow_i32x4(avg_i, avg_i);
-                    let avg_u8 = u8x16_narrow_i16x8(avg_u16, avg_u16);
-                    let bytes = std::mem::transmute::<v128, [u8; 16]>(avg_u8);
-                    dst[offset] = bytes[0];
-                    dst[offset + 1] = bytes[1];
-                    dst[offset + 2] = bytes[2];
-                    dst[offset + 3] = orig_alpha;
-                };
-
-            // Write (x, 0)
-            let orig_px_0 = img.get_pixel(x, 0);
-            write_pixel_v(
-                &mut v_blur_vec,
-                (x as usize) * 4,
-                sum_v,
-                count,
-                orig_px_0[3],
-            );
-
-            for y in 1..height {
-                let out_idx = y as i32 - r - 1;
-                let in_idx = y as i32 + r;
-
-                let p_out = load_pixel_xy(x, out_idx);
-                let p_in = load_pixel_xy(x, in_idx);
-
-                sum_v = u32x4_sub(sum_v, p_out);
-                sum_v = u32x4_add(sum_v, p_in);
-
-                let offset = (y as usize * width as usize + x as usize) * 4;
-                let orig_px = img.get_pixel(x, y);
-                write_pixel_v(&mut v_blur_vec, offset, sum_v, count, orig_px[3]);
-            }
-        }
-
-        RgbaImage::from_raw(width, height, v_blur_vec).unwrap()
-    }
-}
-
-pub(crate) fn fast_box_blur(img: &RgbaImage, radius: u32) -> RgbaImage {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    return fast_box_blur_simd(img, radius);
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    return fast_box_blur_scalar(img, radius);
 }
 
 #[cfg(test)]
@@ -3117,5 +2322,289 @@ mod tests {
         assert!(px[0] < 200);
         assert!(px[1] < 200);
         assert!(px[2] < 210);
+    }
+
+    fn gradient(width: u32, height: u32) -> Vec<u8> {
+        (0..height)
+            .flat_map(|y| {
+                (0..width).flat_map(move |x| {
+                    [
+                        (x * 7 % 256) as u8,
+                        (y * 5 % 256) as u8,
+                        ((x + y) % 256) as u8,
+                        255,
+                    ]
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tiled_render_without_adjustments_is_lossless() {
+        let data = gradient(700, 530);
+        let (out, w, h) =
+            final_render_tiled(&data, 700, 530, &QuickFixAdjustments::default(), None).unwrap();
+        assert_eq!((w, h), (700, 530));
+        assert!(out == data);
+    }
+
+    #[test]
+    fn tiled_render_matches_the_preview() {
+        let data = gradient(700, 530);
+        let adjustments = QuickFixAdjustments {
+            crop: Some(CropSettings {
+                aspect_ratio: Some(1.0),
+                ..Default::default()
+            }),
+            exposure: Some(ExposureSettings {
+                exposure: Some(0.4),
+                contrast: Some(1.1),
+                ..Default::default()
+            }),
+            grain: Some(GrainSettings {
+                amount: 0.3,
+                size: "medium".into(),
+                seed: Some(7),
+            }),
+            ..Default::default()
+        };
+        let (tiled, w, h) = final_render_tiled(&data, 700, 530, &adjustments, None).unwrap();
+        let (preview, pw, ph, _) =
+            process_frame_internal(&mut data.clone(), 700, 530, &adjustments, None).unwrap();
+        assert_eq!((w, h), (530, 530));
+        assert_eq!((w, h), (pw, ph));
+        assert!(tiled == preview);
+    }
+
+    #[test]
+    fn tiled_neighbourhood_effects_have_no_seams() {
+        let data = gradient(700, 530);
+        let adjustments = QuickFixAdjustments {
+            clarity: Some(ClaritySettings { amount: 0.6 }),
+            sharpen: Some(SharpenSettings {
+                amount: 0.5,
+                radius: 1.5,
+                threshold: 0.0,
+            }),
+            ..Default::default()
+        };
+        let (tiled, _, _) = final_render_tiled(&data, 700, 530, &adjustments, None).unwrap();
+        let (preview, _, _, _) =
+            process_frame_internal(&mut data.clone(), 700, 530, &adjustments, None).unwrap();
+        let worst = tiled
+            .iter()
+            .zip(&preview)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max();
+        assert!(worst <= Some(1), "{worst:?}");
+    }
+
+    #[test]
+    fn tiled_flip_keeps_pixels_aligned() {
+        let data = gradient(600, 40);
+        let adjustments = QuickFixAdjustments {
+            geometry: Some(GeometrySettings {
+                flip_horizontal: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (out, _, _) = final_render_tiled(&data, 600, 40, &adjustments, None).unwrap();
+        for x in 0..600usize {
+            let mirrored = 599 - x;
+            assert!(
+                (out[x * 4] as i32 - data[mirrored * 4] as i32).abs() <= 1,
+                "x={x}"
+            );
+        }
+    }
+
+    #[test]
+    fn crop_region_supports_ratio_and_rect() {
+        let ratio = CropSettings {
+            aspect_ratio: Some(1.0),
+            ..Default::default()
+        };
+        assert_eq!(crop_region(300, 200, &ratio), (50, 0, 200, 200));
+        assert_eq!(crop_region(200, 300, &ratio), (0, 50, 200, 200));
+        let rect = CropSettings {
+            rect: Some(CropRect {
+                x: 0.5,
+                y: 0.25,
+                width: 0.9,
+                height: 0.5,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(crop_region(100, 100, &rect), (50, 25, 50, 50));
+        assert_eq!(
+            crop_region(100, 80, &CropSettings::default()),
+            (0, 0, 100, 80)
+        );
+    }
+
+    #[test]
+    fn crop_accepts_both_spellings_of_aspect_ratio() {
+        for json in [r#"{"aspect_ratio":1.5}"#, r#"{"aspectRatio":1.5}"#] {
+            let crop: CropSettings = serde_json::from_str(json).unwrap();
+            assert_eq!(crop.aspect_ratio, Some(1.5));
+        }
+    }
+
+    #[test]
+    fn tiled_geometry_matches_the_preview() {
+        let data = gradient(300, 200);
+        let adjustments = QuickFixAdjustments {
+            crop: Some(CropSettings {
+                rotation: Some(3.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (tiled, _, _) = final_render_tiled(&data, 300, 200, &adjustments, None).unwrap();
+        let (preview, _, _, _) =
+            process_frame_internal(&mut data.clone(), 300, 200, &adjustments, None).unwrap();
+        let center = (100 * 300 + 150) * 4;
+        for i in center..center + 40 {
+            assert!(tiled[i].abs_diff(preview[i]) <= 1);
+        }
+    }
+
+    #[test]
+    fn tiled_half_turn_rotates() {
+        let data = gradient(60, 40);
+        let adjustments = QuickFixAdjustments {
+            crop: Some(CropSettings {
+                rotation: Some(180.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (out, _, _) = final_render_tiled(&data, 60, 40, &adjustments, None).unwrap();
+        let last = data.len() - 4;
+        assert!(out[0].abs_diff(data[last]) <= 1 && out[1].abs_diff(data[last + 1]) <= 1);
+    }
+
+    /// The plain 5x5 formula the optimised filter must match.
+    fn denoise_reference(img: &mut RgbaImage, settings: &DenoiseSettings) {
+        if settings.luminance <= 0.0 && settings.color <= 0.0 {
+            return;
+        }
+
+        let (width, height) = img.dimensions();
+        let source = img.clone(); // Need source for reading neighbors
+
+        for y in 0..height {
+            for x in 0..width {
+                let cx = x as i32;
+                let cy = y as i32;
+
+                let center_px = source.get_pixel(x, y);
+                let center_rgb = [
+                    center_px[0] as f32,
+                    center_px[1] as f32,
+                    center_px[2] as f32,
+                ];
+                let center_yuv = rgb_to_yuv(center_rgb);
+
+                let mut final_y = 0.0;
+                let mut weight_y = 0.0;
+
+                let mut final_u = 0.0;
+                let mut final_v = 0.0;
+                let mut weight_c = 0.0;
+
+                // Kernel size 5x5 (radius 2)
+                let radius = 2;
+                // Sigma parameters (approximate shader logic)
+                let sigma_s = 2.0;
+                let sigma_r = 0.4 * settings.luminance.max(0.001) * 255.0; // Scale to 0..255 range
+
+                for j in -radius..=radius {
+                    for i in -radius..=radius {
+                        let nx = cx + i;
+                        let ny = cy + j;
+
+                        // Clamped lookup
+                        let px = if nx >= 0 && nx < width as i32 && ny >= 0 && ny < height as i32 {
+                            source.get_pixel(nx as u32, ny as u32)
+                        } else {
+                            // Clamp to edge
+                            let cnx = nx.max(0).min(width as i32 - 1);
+                            let cny = ny.max(0).min(height as i32 - 1);
+                            source.get_pixel(cnx as u32, cny as u32)
+                        };
+
+                        let rgb = [px[0] as f32, px[1] as f32, px[2] as f32];
+                        let yuv = rgb_to_yuv(rgb);
+
+                        let dist_sq = (i * i + j * j) as f32;
+                        let w_spatial = (-(dist_sq) / (2.0 * sigma_s * sigma_s)).exp();
+
+                        // Luminance: Bilateral
+                        if settings.luminance > 0.0 {
+                            let diff = (yuv[0] - center_yuv[0]).abs();
+                            let w_range = (-(diff * diff) / (2.0 * sigma_r * sigma_r)).exp();
+                            let w = w_spatial * w_range;
+                            final_y += yuv[0] * w;
+                            weight_y += w;
+                        }
+
+                        // Color: Spatial only
+                        if settings.color > 0.0 {
+                            final_u += yuv[1] * w_spatial;
+                            final_v += yuv[2] * w_spatial;
+                            weight_c += w_spatial;
+                        }
+                    }
+                }
+
+                let out_y = if settings.luminance > 0.0 && weight_y > 0.0 {
+                    final_y / weight_y
+                } else {
+                    center_yuv[0]
+                };
+
+                let out_u = if settings.color > 0.0 && weight_c > 0.0 {
+                    final_u / weight_c
+                } else {
+                    center_yuv[1]
+                };
+
+                let out_v = if settings.color > 0.0 && weight_c > 0.0 {
+                    final_v / weight_c
+                } else {
+                    center_yuv[2]
+                };
+
+                let out_rgb = yuv_to_rgb([out_y, out_u, out_v]);
+                let res_px = Rgba([
+                    clamp_u8(out_rgb[0]),
+                    clamp_u8(out_rgb[1]),
+                    clamp_u8(out_rgb[2]),
+                    center_px[3],
+                ]);
+                img.put_pixel(x, y, res_px);
+            }
+        }
+    }
+
+    #[test]
+    fn test_denoise_matches_the_plain_formula() {
+        let img = RgbaImage::from_fn(37, 23, |x, y| {
+            let noise = ((x * 7919 + y * 104729) % 61) as u8;
+            let edge = if x > 18 { 120 } else { 20 };
+            Rgba([edge + noise, 60 + noise / 2, 200 - noise, 200])
+        });
+        for (luminance, color) in [(0.4, 0.4), (0.05, 0.0), (0.0, 0.7), (1.0, 1.0)] {
+            let settings = DenoiseSettings { luminance, color };
+            let mut expected = img.clone();
+            denoise_reference(&mut expected, &settings);
+            let mut actual = img.clone();
+            apply_denoise_in_place(&mut actual, &settings);
+            for (a, e) in actual.as_raw().iter().zip(expected.as_raw()) {
+                assert!(a.abs_diff(*e) <= 1, "{a} vs {e} at {luminance}/{color}");
+            }
+        }
     }
 }

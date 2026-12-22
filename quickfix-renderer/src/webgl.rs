@@ -814,7 +814,7 @@ impl Renderer for WebGlRenderer {
         height: u32,
         settings: &QuickFixAdjustments,
         _source_id: Option<&str>,
-    ) -> Result<(Vec<u8>, Vec<u32>), RendererError> {
+    ) -> Result<crate::renderer::RenderedFrame, RendererError> {
         self.ensure_initialized(None)?;
 
         // Resize canvas if needed
@@ -840,8 +840,21 @@ impl Renderer for WebGlRenderer {
                 glow::PixelPackData::Slice(&mut pixels),
             );
 
+            // WebGL reads from the bottom row up.
+            let row_bytes = width as usize * 4;
+            let mut upright = Vec::with_capacity(pixels.len());
+            for row in pixels.chunks_exact(row_bytes).rev() {
+                upright.extend_from_slice(row);
+            }
+            let pixels = upright;
+
             let histogram = crate::operations::compute_histogram(&pixels);
-            Ok((pixels, histogram))
+            Ok(crate::renderer::RenderedFrame {
+                data: pixels,
+                width,
+                height,
+                histogram,
+            })
         }
     }
 

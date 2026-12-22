@@ -404,7 +404,7 @@ impl Renderer for WebGpuRenderer {
         height: u32,
         settings: &QuickFixAdjustments,
         _source_id: Option<&str>,
-    ) -> Result<(Vec<u8>, Vec<u32>), RendererError> {
+    ) -> Result<crate::renderer::RenderedFrame, RendererError> {
         self.ensure_initialized().await?;
         let device = self.device.as_ref().unwrap();
         let queue = self.queue.as_ref().unwrap();
@@ -842,7 +842,11 @@ impl Renderer for WebGpuRenderer {
 
         // Readback Buffer
         let u32_size = std::mem::size_of::<u32>() as u32;
-        let output_buffer_size = (u32_size * width * height) as wgpu::BufferAddress;
+        // WebGPU requires aligned rows in buffer copies.
+        let row_bytes = u32_size * width;
+        let padded_row_bytes = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let output_buffer_size =
+            padded_row_bytes as wgpu::BufferAddress * height as wgpu::BufferAddress;
         let output_buffer_desc = wgpu::BufferDescriptor {
             size: output_buffer_size,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
@@ -862,7 +866,7 @@ impl Renderer for WebGpuRenderer {
                 buffer: &output_buffer,
                 layout: wgpu::ImageDataLayout {
                     offset: 0,
-                    bytes_per_row: Some(u32_size * width),
+                    bytes_per_row: Some(padded_row_bytes),
                     rows_per_image: Some(height),
                 },
             },
@@ -886,11 +890,23 @@ impl Renderer for WebGpuRenderer {
             .unwrap()
             .map_err(|e| RendererError::RenderFailed(e.to_string()))?;
 
-        let data = buffer_slice.get_mapped_range().to_vec();
+        let data = {
+            let mapped = buffer_slice.get_mapped_range();
+            mapped
+                .chunks_exact(padded_row_bytes as usize)
+                .flat_map(|row| &row[..row_bytes as usize])
+                .copied()
+                .collect::<Vec<u8>>()
+        };
         output_buffer.unmap();
 
         let histogram = crate::operations::compute_histogram(&data);
-        Ok((data, histogram))
+        Ok(crate::renderer::RenderedFrame {
+            data,
+            width,
+            height,
+            histogram,
+        })
     }
 
     async fn render_to_canvas(
