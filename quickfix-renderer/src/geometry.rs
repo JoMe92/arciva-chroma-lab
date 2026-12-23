@@ -321,3 +321,109 @@ fn solve_gaussian(mut a: [[f32; 8]; 8], mut b: [f32; 8]) -> [f32; 8] {
     }
     x
 }
+
+/// Finds out where a pixel of the finished frame comes from in the photo.
+///
+/// Finished frame -> crop -> rotation -> perspective and flips -> lens distortion -> photo
+pub struct SourceMap {
+    size: [f32; 2],
+    /// Left and top of the crop.
+    offset: [f32; 2],
+    rotation: Option<(f32, f32)>,
+    perspective: Option<[f32; 9]>,
+    flip: [bool; 2],
+    distortion: Option<(f32, f32)>,
+}
+
+impl SourceMap {
+    pub fn new(width: u32, height: u32, adjustments: &crate::QuickFixAdjustments) -> Self {
+        let crop = adjustments.crop.as_ref();
+        let offset = crop.map_or([0.0; 2], |crop| {
+            let (x, y, _, _) = crate::operations::crop_region(width, height, crop);
+            [x as f32, y as f32]
+        });
+        let rotation = crop
+            .and_then(|crop| crop.rotation)
+            .map(|degrees| (-degrees.to_radians()).sin_cos())
+            .filter(|(sin, cos)| sin.abs() > 1e-6 || *cos < 0.0);
+        let geometry = adjustments.geometry.as_ref();
+        let perspective = geometry.and_then(|geometry| {
+            let v = geometry.vertical.unwrap_or(0.0).clamp(-1.0, 1.0);
+            let h = geometry.horizontal.unwrap_or(0.0).clamp(-1.0, 1.0);
+            (v.abs() > 1e-5 || h.abs() > 1e-5)
+                .then(|| calculate_homography_from_unit_square(&calculate_distortion_state(v, h)))
+        });
+        let flip = geometry.map_or([false; 2], |geometry| {
+            [
+                geometry.flip_horizontal.unwrap_or(false),
+                geometry.flip_vertical.unwrap_or(false),
+            ]
+        });
+        let distortion = adjustments
+            .distortion
+            .as_ref()
+            .filter(|d| d.k1.abs() > 1e-5 || d.k2.abs() > 1e-5)
+            .map(|d| (d.k1, d.k2));
+        Self {
+            size: [width as f32, height as f32],
+            offset,
+            rotation,
+            perspective,
+            flip,
+            distortion,
+        }
+    }
+
+    /// Whether pixels lie between those of the photo. Otherwise they can be copied.
+    pub fn resamples(&self) -> bool {
+        self.rotation.is_some()
+            || self.perspective.is_some()
+            || self.flip != [false; 2]
+            || self.distortion.is_some()
+    }
+
+    /// Turns fractions of width and height into fractions of the long edge.
+    pub fn long_edge_scale(&self) -> [f32; 2] {
+        let long = self.size[0].max(self.size[1]);
+        self.size.map(|side| side / long)
+    }
+
+    /// The position of the center of a pixel, as fractions of the photo. It can lie
+    /// outside of the photo.
+    #[inline(always)]
+    pub fn position(&self, x: i32, y: i32) -> [f32; 2] {
+        let [width, height] = self.size;
+        let mut x = x as f32 + self.offset[0] + 0.5;
+        let mut y = y as f32 + self.offset[1] + 0.5;
+        if let Some((sin, cos)) = self.rotation {
+            let (cx, cy) = (width / 2.0, height / 2.0);
+            let (dx, dy) = (x - cx, y - cy);
+            x = dx * cos + dy * sin + cx;
+            y = -dx * sin + dy * cos + cy;
+        }
+        let (mut u, mut v) = (x / width, y / height);
+        if let Some(m) = &self.perspective {
+            let (px, py) = (m[0] * u + m[1] * v + m[2], m[3] * u + m[4] * v + m[5]);
+            let depth = m[6] * u + m[7] * v + m[8];
+            (u, v) = if depth.abs() > 1e-6 {
+                (px / depth, py / depth)
+            } else {
+                (px, py)
+            };
+        }
+        if self.flip[0] {
+            u = 1.0 - u;
+        }
+        if self.flip[1] {
+            v = 1.0 - v;
+        }
+        if let Some((k1, k2)) = self.distortion {
+            let (dx, dy) = (u - 0.5, v - 0.5);
+            let r2 = dx * dx + dy * dy;
+            let scaling = 1.0 + k1 * r2 + k2 * r2 * r2;
+            u = 0.5 + dx * scaling;
+            v = 0.5 + dy * scaling;
+        }
+        [u, v]
+    }
+}

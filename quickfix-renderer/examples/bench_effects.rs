@@ -71,6 +71,18 @@ const EFFECTS: &[(&str, &str)] = &[
         "grain",
         r#"{"grain":{"amount":0.5,"size":"medium","seed":7}}"#,
     ),
+    (
+        "layer, gradient",
+        r#"{"layers":[{"adjustments":{"exposure":{"exposure":-0.7}},"mask":[{"type":"linear","from":[0.5,0.1],"to":[0.5,0.6]}]}]}"#,
+    ),
+    (
+        "layer, brush",
+        r#"{"layers":[{"adjustments":{"exposure":{"exposure":-0.7}},"mask":[{"type":"brush","strokes":[{"points":[0.2,0.2,0.4,0.3,0.6,0.7,0.8,0.6],"radius":0.05}]}]}]}"#,
+    ),
+    (
+        "heal",
+        r#"{"retouch":[{"type":"heal","strokes":[{"points":[0.4,0.4,0.6,0.5],"radius":0.04}],"offset":[0.2,0.2]}]}"#,
+    ),
 ];
 
 /// Smooth areas, fine texture and hard edges.
@@ -139,5 +151,29 @@ fn main() {
             .unwrap();
         let time = start.elapsed().as_micros() as f64 / 1000.0;
         println!("{:<24}{time:>8.1} ms", format!("exposure slider {step}"));
+    }
+
+    // A slider of the third of three layers.
+    let mut pipeline = PreviewPipeline::default();
+    for step in 0..4 {
+        let layer = |mask: &str| {
+            format!(
+                r#"{{"adjustments":{{"exposure":{{"exposure":0.{step}}},"color":{{"saturation":0.2}}}},"mask":[{mask}]}}"#
+            )
+        };
+        let layers = [
+            r#"{"type":"linear","from":[0.5,0.1],"to":[0.5,0.6]}"#,
+            r#"{"type":"radial","center":[0.5,0.5],"radius":[0.3,0.2],"feather":0.5}"#,
+            r#"{"type":"luma","min":0.5,"max":1,"feather":0.1}"#,
+        ]
+        .map(layer)
+        .join(",");
+        let adjustments = serde_json::from_str(&format!(r#"{{"layers":[{layers}]}}"#)).unwrap();
+        let start = Instant::now();
+        pipeline
+            .process(&data, width, height, &adjustments, None)
+            .unwrap();
+        let time = start.elapsed().as_micros() as f64 / 1000.0;
+        println!("{:<24}{time:>8.1} ms", format!("three layers {step}"));
     }
 }

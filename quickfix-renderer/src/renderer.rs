@@ -26,6 +26,11 @@ pub trait Renderer {
     /// Initialize the renderer with the given canvas (optional)
     async fn init(&mut self) -> Result<(), RendererError>;
 
+    /// Images, masks and repairs. The GPU backends do not have them.
+    fn pipeline(&mut self) -> Option<&mut crate::operations::PreviewPipeline> {
+        None
+    }
+
     /// Render a frame with the given settings and return the result as a buffer
     async fn render(
         &mut self,
