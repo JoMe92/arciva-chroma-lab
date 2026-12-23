@@ -19,6 +19,10 @@ const EFFECTS: &[(&str, &str)] = &[
     ),
     ("color", r#"{"color":{"temperature":0.2,"tint":-0.1}}"#),
     (
+        "saturation",
+        r#"{"color":{"saturation":0.2,"vibrance":0.3}}"#,
+    ),
+    (
         "curves",
         r#"{"curves":{"intensity":0.8,"master":{"points":[{"x":0,"y":0},{"x":0.5,"y":0.6},{"x":1,"y":1}]}}}"#,
     ),

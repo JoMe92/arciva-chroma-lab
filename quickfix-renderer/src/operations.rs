@@ -224,6 +224,11 @@ fn finish_frame(
         tone.apply(&mut img);
     }
 
+    // 6.5 Saturation
+    if let Some(color) = &adjustments.color {
+        apply_saturation_in_place(&mut img, color);
+    }
+
     // 7. HSL
     if let Some(hsl) = &adjustments.hsl {
         apply_hsl_in_place(&mut img, hsl);
@@ -507,6 +512,9 @@ pub fn final_render_tiled(
         }
         if let Some(tone) = &tone {
             tone.apply(&mut tile_buffer);
+        }
+        if let Some(color) = &adjustments.color {
+            apply_saturation_in_place(&mut tile_buffer, color);
         }
         if let Some(hsl) = &adjustments.hsl {
             apply_hsl_in_place(&mut tile_buffer, hsl);
@@ -1304,6 +1312,27 @@ fn hsl_to_rgb(hsl: [f32; 3]) -> [f32; 3] {
     let b = pick(!s3 & s5, (!s2 & s3) | !s5);
 
     [r + m, g + m, b + m]
+}
+
+/// Moves every color away from the gray of the same brightness, or towards it.
+pub(crate) fn apply_saturation_in_place(img: &mut RgbaImage, settings: &ColorSettings) {
+    let saturation = 1.0 + clamp(settings.saturation.unwrap_or(0.0), -1.0, 1.0);
+    let vibrance = clamp(settings.vibrance.unwrap_or(0.0), -1.0, 1.0);
+    if saturation == 1.0 && vibrance == 0.0 {
+        return;
+    }
+    // The result is rounded down afterwards.
+    const ROUND: f32 = 0.5 / 255.0;
+    map_blocks(img, |_, _, [r, g, b]| {
+        for i in 0..BLOCK {
+            let gray = 0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i];
+            let colorful = fmax(fmax(r[i], g[i]), b[i]) - fmin(fmin(r[i], g[i]), b[i]);
+            let factor = saturation * (1.0 + vibrance * (1.0 - colorful));
+            r[i] = gray + (r[i] - gray) * factor + ROUND;
+            g[i] = gray + (g[i] - gray) * factor + ROUND;
+            b[i] = gray + (b[i] - gray) * factor + ROUND;
+        }
+    });
 }
 
 pub(crate) fn apply_hsl_in_place(img: &mut RgbaImage, settings: &HslSettings) {
@@ -2307,6 +2336,42 @@ mod tests {
         assert!((rgb_back[2] - 0.0).abs() < 1e-5);
     }
 
+    fn saturated(color: [u8; 3], saturation: f32, vibrance: f32) -> [u8; 3] {
+        let [r, g, b] = color;
+        let mut img = RgbaImage::from_pixel(3, 2, Rgba([r, g, b, 77]));
+        let settings = ColorSettings {
+            saturation: Some(saturation),
+            vibrance: Some(vibrance),
+            ..Default::default()
+        };
+        apply_saturation_in_place(&mut img, &settings);
+        let [r, g, b, alpha] = img.get_pixel(2, 1).0;
+        assert_eq!(alpha, 77);
+        [r, g, b]
+    }
+
+    #[test]
+    fn saturation_keeps_grays_and_brightness() {
+        for level in 0..=255 {
+            assert_eq!(saturated([level; 3], 1.0, 1.0), [level; 3]);
+            assert_eq!(saturated([level, 90, 200], 0.0, 0.0), [level, 90, 200]);
+        }
+        let [r, g, b] = saturated([200, 100, 50], -1.0, 0.0);
+        assert_eq!([r, g, b], [118; 3]);
+        // Twice the distance from the gray of 117.7.
+        assert_eq!(saturated([150, 110, 100], 1.0, 0.0), [182, 102, 82]);
+    }
+
+    #[test]
+    fn vibrance_changes_pale_colors_more() {
+        let spread = |[r, _, b]: [u8; 3]| r as f32 - b as f32;
+        let gain = |color| spread(saturated(color, 0.0, 0.5)) / spread(color);
+        let (pale, strong) = (gain([130, 120, 110]), gain([220, 90, 20]));
+        assert!(pale > 1.4, "{pale}");
+        assert!(strong < 1.15, "{strong}");
+        assert!(spread(saturated([130, 120, 110], 0.0, -0.5)) < 12.0);
+    }
+
     #[test]
     fn test_apply_hsl_red_saturation() {
         let mut img = create_test_image(1, 1, [255, 0, 0, 255]); // Pure Red
@@ -2870,7 +2935,7 @@ mod tests {
     #[test]
     fn blocks_do_not_depend_on_the_width_and_keep_alpha() {
         let settings: QuickFixAdjustments = serde_json::from_str(
-            r#"{"hsl":{"red":{"hue":0.5,"saturation":0.4,"luminance":0.1},"blue":{"hue":-1.0,"saturation":-0.5,"luminance":0.2}},
+            r#"{"color":{"saturation":0.3,"vibrance":-0.4},"hsl":{"red":{"hue":0.5,"saturation":0.4,"luminance":0.1},"blue":{"hue":-1.0,"saturation":-0.5,"luminance":0.2}},
                 "splitToning":{"shadowHue":220,"shadowSat":0.4,"highlightHue":40,"highlightSat":0.3,"balance":0.1},
                 "dehaze":{"amount":0.5}}"#,
         )
