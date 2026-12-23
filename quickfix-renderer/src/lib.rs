@@ -5,8 +5,10 @@ use wasm_bindgen::prelude::*;
 pub mod api_types;
 pub mod geometry;
 pub mod lut_parser;
+pub mod masks;
 pub mod operations;
 pub mod renderer;
+pub mod retouch;
 pub mod shaders;
 #[cfg(all(target_arch = "wasm32", feature = "webgl2"))]
 pub mod webgl;
@@ -198,6 +200,76 @@ pub struct QuickFixAdjustments {
     pub clarity: Option<ClaritySettings>,
     pub dehaze: Option<DehazeSettings>,
     pub distortion: Option<LensDistortionSettings>,
+
+    /// Repairs of single places, applied before everything else.
+    pub retouch: Option<Vec<retouch::Retouch>>,
+    /// Adjustments of parts of the photo, the lowest layer first.
+    pub layers: Option<Vec<Layer>>,
+}
+
+/// Adjustments that a layer can have. The others only make sense for a whole photo.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LayerAdjustments {
+    pub exposure: Option<ExposureSettings>,
+    pub color: Option<ColorSettings>,
+    pub curves: Option<CurvesSettings>,
+    pub hsl: Option<HslSettings>,
+    pub split_toning: Option<SplitToningSettings>,
+    pub dehaze: Option<DehazeSettings>,
+    pub clarity: Option<ClaritySettings>,
+    pub sharpen: Option<SharpenSettings>,
+}
+
+impl LayerAdjustments {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.exposure.is_none()
+            && self.color.is_none()
+            && self.curves.is_none()
+            && self.hsl.is_none()
+            && self.split_toning.is_none()
+            && self.dehaze.is_none()
+            && self.clarity.is_none()
+            && self.sharpen.is_none()
+    }
+
+    pub(crate) fn to_adjustments(&self) -> QuickFixAdjustments {
+        let layer = self.clone();
+        QuickFixAdjustments {
+            exposure: layer.exposure,
+            color: layer.color,
+            curves: layer.curves,
+            hsl: layer.hsl,
+            split_toning: layer.split_toning,
+            dehaze: layer.dehaze,
+            clarity: layer.clarity,
+            sharpen: layer.sharpen,
+            ..Default::default()
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn full() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Layer {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// From 0 to 1.
+    #[serde(default = "full")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub adjustments: LayerAdjustments,
+    /// Without any part, the layer changes the whole photo.
+    #[serde(default)]
+    pub mask: Vec<masks::MaskPart>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -261,6 +333,11 @@ export class QuickFixRenderer {
   render_to_canvas(data: Uint8Array, width: number, height: number, adjustments: QuickFixAdjustments, canvas: HTMLCanvasElement): Promise<void>;
   final_render(data: Uint8Array, width: number, height: number, adjustments: QuickFixAdjustments): Promise<FrameResult>;
   set_lut(lut: LutResult, id?: string): Promise<void>;
+  /** Keeps an RGBA image that masks and patches can refer to by its name. */
+  set_image(name: string, data: Uint8Array, width: number, height: number): void;
+  remove_image(name: string): void;
+  /** How much a layer changes each pixel of the finished frame, from 0 to 255. */
+  layer_mask(data: Uint8Array, width: number, height: number, adjustments: QuickFixAdjustments, index: number): MaskResult;
 }
 
 export function get_opaque_crop(rotation_deg: number, width: number, height: number): CropRect;
@@ -389,13 +466,88 @@ export interface QuickFixAdjustments {
     clarity?: ClaritySettings;
     dehaze?: DehazeSettings;
     distortion?: LensDistortionSettings;
+    /** Repairs of single places, applied before everything else. */
+    retouch?: Retouch[];
+    /** Adjustments of parts of the photo, the lowest layer first. At most 16. */
+    layers?: Layer[];
 }
+
+/** Fractions of the width and height of the photo before geometry and crop. */
+export type Position = [number, number];
+
+/** A line drawn with a round brush. */
+export interface Stroke {
+    /** `x, y, x, y, …`, as in `Position`. */
+    points: number[];
+    /** Fraction of the long edge of the photo. */
+    radius: number;
+    /** From 0 (soft) to 1 (sharp). */
+    hardness?: number;
+    opacity?: number;
+    /** Takes away what earlier strokes painted. */
+    erase?: boolean;
+}
+
+export type MaskShape =
+    /** Everything before `from`, nothing after `to`. */
+    | { type: "linear"; from: Position; to: Position }
+    /** The inside of an ellipse. The radii are fractions of the long edge. */
+    | { type: "radial"; center: Position; radius: [number, number]; angle?: number; feather?: number }
+    | { type: "brush"; strokes: Stroke[] }
+    /** The brightness of an image of the whole photo, see `set_image`. */
+    | { type: "image"; image: string; quarters?: number; feather?: number }
+    /** By brightness before all adjustments, from 0 to 1. */
+    | { type: "luma"; min: number; max: number; feather?: number }
+    /** By color before all adjustments, red, green and blue from 0 to 1. */
+    | { type: "color"; color: [number, number, number]; tolerance: number; feather?: number };
+
+/** `op` says how a part changes the mask of the parts before it. */
+export type MaskPart = MaskShape & { op?: "add" | "subtract" | "intersect"; invert?: boolean };
+
+export type LayerAdjustments = Pick<QuickFixAdjustments,
+    "exposure" | "color" | "curves" | "hsl" | "splitToning" | "dehaze" | "clarity" | "sharpen">;
+
+export interface Layer {
+    enabled?: boolean;
+    opacity?: number;
+    adjustments?: LayerAdjustments;
+    /** Without any part, the layer changes the whole photo. */
+    mask?: MaskPart[];
+}
+
+export type Retouch =
+    /** `offset` leads from the place to its source, as fractions of width and height. */
+    | { type: "clone" | "heal"; strokes: Stroke[]; offset: Position; opacity?: number }
+    /** An image instead of the part `[x, y, width, height]`, see `set_image`. */
+    | { type: "patch"; image: string; rect: [number, number, number, number]; quarters?: number; opacity?: number };
+
+/** A source for healing that looks like the surroundings, or undefined without room for one. */
+export function find_heal_source(data: Uint8Array, width: number, height: number, strokes: Stroke[]): Position | undefined;
 
 "#;
 
 impl QuickFixAdjustments {
     pub fn new() -> QuickFixAdjustments {
         QuickFixAdjustments::default()
+    }
+
+    /// Images that have to be there for a complete result, each once.
+    pub fn image_names(&self) -> Vec<&str> {
+        let retouch = self.retouch.iter().flatten().filter_map(|step| match step {
+            retouch::Retouch::Patch { image, .. } => Some(image.as_str()),
+            _ => None,
+        });
+        let layers = self.layers.iter().flatten();
+        let masks = layers
+            .flat_map(|layer| &layer.mask)
+            .filter_map(|part| match &part.shape {
+                masks::MaskShape::Image { image, .. } => Some(image.as_str()),
+                _ => None,
+            });
+        let mut names: Vec<&str> = retouch.chain(masks).collect();
+        names.sort_unstable();
+        names.dedup();
+        names
     }
 }
 
@@ -417,6 +569,46 @@ impl FrameResult {
     pub fn histogram(&self) -> Vec<u32> {
         self.histogram.clone()
     }
+}
+
+/// One value for each pixel.
+#[wasm_bindgen]
+pub struct MaskResult {
+    data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[wasm_bindgen]
+impl MaskResult {
+    #[wasm_bindgen(getter)]
+    pub fn data(&self) -> Vec<u8> {
+        self.data.clone()
+    }
+}
+
+fn rgba_image(data: &[u8], width: u32, height: u32) -> Result<image::RgbaImage, String> {
+    image::RgbaImage::from_raw(width, height, data.to_vec())
+        .ok_or_else(|| "Invalid buffer size".to_string())
+}
+
+#[wasm_bindgen(skip_typescript)]
+pub fn find_heal_source(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    strokes: JsValue,
+) -> Result<Option<Vec<f32>>, JsValue> {
+    let strokes: Vec<masks::Stroke> = serde_wasm_bindgen::from_value(strokes)?;
+    let photo = rgba_image(data, width, height)?;
+    Ok(retouch::find_source(&photo, &strokes).map(|offset| offset.to_vec()))
+}
+
+/// Moves the edges of a mask, one value per pixel, to those in an RGBA photo of the same
+/// size. `radius` is how far an edge can move, in pixels.
+#[wasm_bindgen]
+pub fn refine_mask(data: &[u8], mask: &[u8], width: u32, height: u32, radius: u32) -> Vec<u8> {
+    masks::refine(data, mask, width as usize, height as usize, radius as usize)
 }
 
 // Legacy CPU synchronous entry point - kept for backward compat or direct usage
@@ -466,6 +658,10 @@ impl Renderer for CpuRenderer {
         self.luts.insert(id.clone(), (data.to_vec(), size));
         self.active_lut = Some(id);
         Ok(())
+    }
+
+    fn pipeline(&mut self) -> Option<&mut operations::PreviewPipeline> {
+        Some(&mut self.pipeline)
     }
 
     async fn render(
@@ -701,6 +897,45 @@ impl QuickFixRenderer {
         Ok(())
     }
 
+    #[wasm_bindgen(skip_typescript)]
+    pub fn set_image(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), JsValue> {
+        let image = rgba_image(data, width, height)?;
+        self.pipeline()?.set_image(name, image);
+        Ok(())
+    }
+
+    #[wasm_bindgen(skip_typescript)]
+    pub fn remove_image(&mut self, name: &str) -> Result<(), JsValue> {
+        self.pipeline()?.remove_image(name);
+        Ok(())
+    }
+
+    #[wasm_bindgen(skip_typescript)]
+    pub fn layer_mask(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        adjustments: JsValue,
+        index: usize,
+    ) -> Result<MaskResult, JsValue> {
+        let adjustments: QuickFixAdjustments = serde_wasm_bindgen::from_value(adjustments)?;
+        let (data, width, height) =
+            self.pipeline()?
+                .layer_mask(data, width, height, &adjustments, index)?;
+        Ok(MaskResult {
+            data,
+            width,
+            height,
+        })
+    }
+
     // Keep render_to_canvas for convenience if passing a canvas directly
     pub async fn render_to_canvas(
         &mut self,
@@ -757,6 +992,11 @@ impl QuickFixRenderer {
 }
 
 impl QuickFixRenderer {
+    fn pipeline(&mut self) -> Result<&mut operations::PreviewPipeline, JsValue> {
+        let missing = || JsValue::from_str("Only the CPU backend has layers and repairs");
+        self.renderer.pipeline().ok_or_else(missing)
+    }
+
     /// The GPU backends always draw at the size of their input, which would
     /// stretch a cropped photo. This applies geometry and crop first and returns
     /// the cropped pixels with the adjustments that are left to render.

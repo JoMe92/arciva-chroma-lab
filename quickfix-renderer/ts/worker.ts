@@ -3,7 +3,7 @@
  * Manages the WASM renderer instance and handles messages from the main thread.
  */
 
-import init, { QuickFixRenderer, init_panic_hook, RendererOptions, parse_lut, ProcessOptions } from '../pkg/quickfix_renderer';
+import init, { QuickFixRenderer, init_panic_hook, RendererOptions, parse_lut, ProcessOptions, find_heal_source, refine_mask } from '../pkg/quickfix_renderer';
 import { WorkerMessage, WorkerResponse } from './protocol';
 
 const ctx: DedicatedWorkerGlobalScope = self as any;
@@ -16,6 +16,8 @@ let latestRequestId = 0;
 
 // Store source image data to avoid re-transferring on every render
 let sourceImage: Uint8Array | null = null;
+let sourceWidth = 0;
+let sourceHeight = 0;
 
 /**
  * Initializes the WASM module if not already initialized.
@@ -65,7 +67,8 @@ ctx.onmessage = async (e: MessageEvent<WorkerMessage>) => {
                 } else {
                     sourceImage = new Uint8Array(newImage as ArrayBuffer);
                 }
-                // console.log("Worker: Image set", w, h);
+                sourceWidth = w;
+                sourceHeight = h;
                 break;
 
             case 'UPLOAD_LUT':
@@ -204,6 +207,44 @@ ctx.onmessage = async (e: MessageEvent<WorkerMessage>) => {
                 ctx.postMessage(frameResponse, [resultBuffer]);
                 result.free();
                 break;
+
+            case 'SET_NAMED_IMAGE': {
+                if (!renderer) throw new Error("Renderer not initialized");
+                const { name, data, width, height } = msg.payload;
+                renderer.set_image(name, new Uint8Array(data), width, height);
+                break;
+            }
+
+            case 'REMOVE_NAMED_IMAGE':
+                renderer?.remove_image(msg.payload.name);
+                break;
+
+            case 'LAYER_MASK': {
+                if (!renderer || !sourceImage) throw new Error("No source image set");
+                const { requestId, adjustments, index } = msg.payload;
+                const mask = renderer.layer_mask(sourceImage, sourceWidth, sourceHeight, adjustments, index);
+                const value = { data: mask.data, width: mask.width, height: mask.height };
+                mask.free();
+                ctx.postMessage({ type: 'RESULT', payload: { requestId, value } } as WorkerResponse, [value.data.buffer]);
+                break;
+            }
+
+            case 'HEAL_SOURCE': {
+                if (!sourceImage) throw new Error("No source image set");
+                const { requestId, strokes } = msg.payload;
+                const offset = find_heal_source(sourceImage, sourceWidth, sourceHeight, strokes);
+                const value = offset ? Array.from(offset) : null;
+                ctx.postMessage({ type: 'RESULT', payload: { requestId, value } } as WorkerResponse);
+                break;
+            }
+
+            case 'REFINE_MASK': {
+                await initializeWasm();
+                const { requestId, data, mask, width, height, radius } = msg.payload;
+                const value = refine_mask(new Uint8Array(data), new Uint8Array(mask), width, height, radius);
+                ctx.postMessage({ type: 'RESULT', payload: { requestId, value } } as WorkerResponse, [value.buffer]);
+                break;
+            }
 
             case 'CANCEL':
                 // Update latest request ID to effectively cancel any in-flight work for older IDs

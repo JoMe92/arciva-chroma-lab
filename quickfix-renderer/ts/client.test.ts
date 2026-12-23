@@ -51,6 +51,18 @@ class MockWorker implements Partial<Worker> {
                     });
                 }, 20);
                 break;
+            case 'HEAL_SOURCE':
+                this.emitMessage({
+                    type: 'RESULT',
+                    payload: { requestId: msg.payload.requestId, value: [0.1, 0] }
+                });
+                break;
+            case 'LAYER_MASK':
+                this.emitMessage({
+                    type: 'ERROR',
+                    payload: { requestId: msg.payload.requestId, error: 'There is no such layer' }
+                });
+                break;
             case 'SET_IMAGE':
                 // No response needed for SET_IMAGE in protocol, or maybe just silent acknowledgment
                 break;
@@ -115,5 +127,11 @@ describe('QuickFixClient', () => {
 
         expect(r1.width).toBe(10);
         expect(r2.width).toBe(20);
+    });
+
+    it('answers questions about the source image', async () => {
+        const strokes = [{ points: [0.5, 0.5], radius: 0.1 }];
+        await expect(client.healSource(strokes)).resolves.toEqual([0.1, 0]);
+        await expect(client.layerMask({}, 3)).rejects.toThrow('There is no such layer');
     });
 });

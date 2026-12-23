@@ -1,6 +1,8 @@
+use crate::geometry::SourceMap;
+use crate::masks::{Drawings, Images, Mask, MaskPart};
 use crate::{
     ClaritySettings, ColorSettings, CropSettings, CurvesSettings, DehazeSettings, DenoiseSettings,
-    ExposureSettings, GeometrySettings, GrainSettings, HslSettings, LensDistortionSettings,
+    ExposureSettings, GeometrySettings, GrainSettings, HslSettings, Layer, LensDistortionSettings,
     QuickFixAdjustments, SharpenSettings, SplitToningSettings, VignetteSettings,
 };
 use image::{ImageBuffer, Rgba, RgbaImage};
@@ -74,16 +76,7 @@ pub fn process_frame_internal(
     adjustments: &QuickFixAdjustments,
     lut_buffer: Option<(&[f32], u32)>,
 ) -> Result<(Vec<u8>, u32, u32, Vec<u32>), String> {
-    let source =
-        ImageBuffer::from_raw(width, height, data.to_vec()).ok_or("Invalid buffer size")?;
-    let mut img = match has_geometry(adjustments) {
-        true => apply_geometry_steps(&source, adjustments),
-        false => source,
-    };
-    if let Some(denoise) = &adjustments.denoise {
-        apply_denoise_in_place(&mut img, denoise);
-    }
-    Ok(finish_frame(img, adjustments, lut_buffer))
+    PreviewPipeline::default().process(data, width, height, adjustments, lut_buffer)
 }
 
 fn has_geometry(adjustments: &QuickFixAdjustments) -> bool {
@@ -107,12 +100,16 @@ fn apply_geometry_steps(source: &RgbaImage, adjustments: &QuickFixAdjustments) -
 
 /// Renders previews and keeps the slow first steps of the last ones.
 ///
-/// Rotating and denoising a photo takes far longer than most other steps, and their
-/// result stays the same while a user changes, for example, the exposure.
+/// Repairing, rotating and denoising a photo and calculating masks takes far longer than
+/// most other steps, and their result stays the same while a user changes, for example,
+/// the exposure.
 #[derive(Default)]
 pub struct PreviewPipeline {
     /// The most recently used image is the last one.
     kept: Vec<(StepKey, RgbaImage)>,
+    masks: Vec<(StepKey, Vec<MaskPart>, Arc<Vec<u8>>)>,
+    drawings: Drawings,
+    images: Images,
 }
 
 /// Identifies the photo and all settings that led to an image.
@@ -125,8 +122,28 @@ struct StepKey {
 }
 
 impl PreviewPipeline {
-    /// Two steps for each of two sizes of a photo.
-    const KEPT_IMAGES: usize = 4;
+    /// Three steps for each of two sizes of a photo.
+    const KEPT_IMAGES: usize = 6;
+    /// Those of all layers for each of two sizes.
+    const KEPT_MASKS: usize = 2 * MAX_LAYERS;
+
+    /// Keeps an image that adjustments can refer to by `name`.
+    pub fn set_image(&mut self, name: &str, image: RgbaImage) {
+        self.images.insert(name.to_string(), Arc::new(image));
+        self.forget_results();
+    }
+
+    pub fn remove_image(&mut self, name: &str) {
+        if self.images.remove(name).is_some() {
+            self.forget_results();
+        }
+    }
+
+    fn forget_results(&mut self) {
+        self.kept.clear();
+        self.masks.clear();
+        self.drawings.forget_images();
+    }
 
     pub fn process(
         &mut self,
@@ -136,52 +153,138 @@ impl PreviewPipeline {
         adjustments: &QuickFixAdjustments,
         lut_buffer: Option<(&[f32], u32)>,
     ) -> Result<(Vec<u8>, u32, u32, Vec<u32>), String> {
-        if !has_geometry(adjustments) && adjustments.denoise.is_none() {
-            return process_frame_internal(data, width, height, adjustments, lut_buffer);
+        let layers = active_layers(adjustments);
+        let (img, key) = self.first_steps(data, width, height, adjustments, !layers.is_empty())?;
+        let mut masks = Vec::with_capacity(layers.len());
+        for layer in &layers {
+            masks.push(self.mask(&img, &key, &layer.mask, (width, height), adjustments));
         }
+        Ok(finish_frame(img, adjustments, lut_buffer, &layers, &masks))
+    }
+
+    /// How much layer `index` changes each pixel of the finished frame, from 0 to 255,
+    /// with the size of the frame.
+    pub fn layer_mask(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        adjustments: &QuickFixAdjustments,
+        index: usize,
+    ) -> Result<(Vec<u8>, u32, u32), String> {
+        let layers = adjustments.layers.as_deref().unwrap_or_default();
+        let layer = layers.get(index).ok_or("There is no such layer")?;
+        let (img, key) = self.first_steps(data, width, height, adjustments, true)?;
+        let mask = self.mask(&img, &key, &layer.mask, (width, height), adjustments);
+        Ok((mask.to_vec(), img.width(), img.height()))
+    }
+
+    fn mask(
+        &mut self,
+        img: &RgbaImage,
+        key: &StepKey,
+        parts: &[MaskPart],
+        size: (u32, u32),
+        adjustments: &QuickFixAdjustments,
+    ) -> Arc<Vec<u8>> {
+        let known = |(kept_key, kept_parts, _): &(StepKey, Vec<MaskPart>, Arc<Vec<u8>>)| {
+            kept_key == key && kept_parts == parts
+        };
+        if let Some(index) = self.masks.iter().position(known) {
+            let entry = self.masks.remove(index);
+            let mask = entry.2.clone();
+            self.masks.push(entry);
+            return mask;
+        }
+        let map = SourceMap::new(size.0, size.1, adjustments);
+        let mask = Mask::new(parts, size, &self.images, &mut self.drawings);
+        let mask = Arc::new(mask.values(img, &map, 0, 0));
+        if self.masks.len() == Self::KEPT_MASKS {
+            self.masks.remove(0);
+        }
+        self.masks.push((key.clone(), parts.to_vec(), mask.clone()));
+        mask
+    }
+
+    /// The photo after repairs, geometry, crop and denoising. The key is only complete if
+    /// it is `needed` or one of these steps was.
+    fn first_steps(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        adjustments: &QuickFixAdjustments,
+        needed: bool,
+    ) -> Result<(RgbaImage, StepKey), String> {
         if data.len() != width as usize * height as usize * 4 {
             return Err("Invalid buffer size".to_string());
         }
-
-        let geometry = StepKey {
+        let retouch = adjustments.retouch.as_deref().unwrap_or_default();
+        let repairs = !retouch.is_empty();
+        let turns = has_geometry(adjustments);
+        let denoise = adjustments.denoise.as_ref();
+        let mut key = StepKey {
             width,
             height,
-            checksum: checksum(data),
-            settings: format!(
-                "{:?}{:?}{:?}",
-                adjustments.distortion, adjustments.geometry, adjustments.crop
-            ),
+            checksum: [0; 2],
+            settings: String::new(),
         };
-        let mut result = geometry.clone();
-        if let Some(denoise) = &adjustments.denoise {
-            result.settings += &format!("{denoise:?}");
+        let photo = || {
+            ImageBuffer::from_raw(width, height, data.to_vec())
+                .ok_or_else(|| "Invalid buffer size".to_string())
+        };
+        if !repairs && !turns && denoise.is_none() && !needed {
+            return Ok((photo()?, key));
         }
 
-        let img = match self.find(&result) {
-            Some(img) => img,
-            None => {
-                let mut img = match self.find(&geometry) {
-                    Some(img) => img,
-                    None => {
-                        let source = ImageBuffer::from_raw(width, height, data.to_vec())
-                            .ok_or("Invalid buffer size")?;
-                        if has_geometry(adjustments) {
-                            let img = apply_geometry_steps(&source, adjustments);
-                            self.keep(geometry, &img);
-                            img
-                        } else {
-                            source
-                        }
-                    }
-                };
-                if let Some(denoise) = &adjustments.denoise {
-                    apply_denoise_in_place(&mut img, denoise);
-                    self.keep(result, &img);
-                }
-                img
+        key.checksum = checksum(data);
+        // One key for each step that is needed.
+        let mut keys: [Option<StepKey>; 3] = [None, None, None];
+        let steps = [
+            repairs.then(|| format!("{retouch:?}")),
+            turns.then(|| {
+                format!(
+                    "{:?}{:?}{:?}",
+                    adjustments.distortion, adjustments.geometry, adjustments.crop
+                )
+            }),
+            denoise.map(|denoise| format!("{denoise:?}")),
+        ];
+        for (index, settings) in steps.into_iter().enumerate() {
+            if let Some(settings) = settings {
+                key.settings += &format!("{index}{settings}");
+                keys[index] = Some(key.clone());
             }
+        }
+        // The last step whose result is known.
+        let mut img = None;
+        let mut next = 0;
+        for index in (0..keys.len()).rev() {
+            if let Some(found) = keys[index].as_ref().and_then(|key| self.find(key)) {
+                (img, next) = (Some(found), index + 1);
+                break;
+            }
+        }
+        let mut img = match img {
+            Some(img) => img,
+            None => photo()?,
         };
-        Ok(finish_frame(img, adjustments, lut_buffer))
+        for (index, step) in keys.into_iter().enumerate().skip(next) {
+            let Some(step) = step else {
+                continue;
+            };
+            match index {
+                0 => crate::retouch::apply(&mut img, retouch, &self.images),
+                1 => img = apply_geometry_steps(&img, adjustments),
+                _ => {
+                    if let Some(denoise) = denoise {
+                        apply_denoise_in_place(&mut img, denoise);
+                    }
+                }
+            }
+            self.keep(step, &img);
+        }
+        Ok((img, key))
     }
 
     fn find(&mut self, key: &StepKey) -> Option<RgbaImage> {
@@ -213,48 +316,119 @@ fn checksum(data: &[u8]) -> [u64; 2] {
     sums
 }
 
+/// More layers than this are ignored.
+pub const MAX_LAYERS: usize = 16;
+
+/// Layers that change something, the lowest first.
+fn active_layers(adjustments: &QuickFixAdjustments) -> Vec<&Layer> {
+    let layers = adjustments.layers.as_deref().unwrap_or_default();
+    layers
+        .iter()
+        .take(MAX_LAYERS)
+        .filter(|layer| layer.enabled && layer.opacity > 0.0 && !layer.adjustments.is_empty())
+        .collect()
+}
+
+/// Steps 4 to 8, which a layer can have as well.
+fn apply_colors(
+    img: &mut RgbaImage,
+    adjustments: &QuickFixAdjustments,
+    tone: Option<&ToneTables>,
+    lut_buffer: Option<(&[f32], u32)>,
+    clarity_radius: u32,
+) {
+    // 4. - 6. Exposure, color and curves
+    if let Some(tone) = tone {
+        tone.apply(img);
+    }
+    // 6.5 Saturation
+    if let Some(color) = &adjustments.color {
+        apply_saturation_in_place(img, color);
+    }
+    // 7. HSL
+    if let Some(hsl) = &adjustments.hsl {
+        apply_hsl_in_place(img, hsl);
+    }
+    // 7.5 Split Toning
+    if let Some(st) = &adjustments.split_toning {
+        apply_split_toning_in_place(img, st);
+    }
+    // 7.6 Dehaze
+    if let Some(dehaze) = &adjustments.dehaze {
+        apply_dehaze_in_place(img, dehaze);
+    }
+    // 7.7 Clarity
+    if let Some(clarity) = adjustments
+        .clarity
+        .as_ref()
+        .filter(|c| c.amount.abs() >= 1e-4)
+    {
+        apply_clarity_with_radius(img, clarity, clarity_radius);
+    }
+    // 8. LUT
+    if let (Some(lut_settings), Some((lut_data, lut_size))) = (&adjustments.lut, lut_buffer) {
+        apply_lut_in_place(img, lut_data, lut_size, lut_settings);
+    }
+}
+
+/// A layer with everything that is the same for the whole photo.
+struct ReadyLayer {
+    adjustments: QuickFixAdjustments,
+    tone: Option<ToneTables>,
+    opacity: f32,
+}
+
+impl ReadyLayer {
+    fn new(layer: &Layer) -> Self {
+        let adjustments = layer.adjustments.to_adjustments();
+        Self {
+            tone: ToneTables::new(&adjustments),
+            adjustments,
+            opacity: clamp(layer.opacity, 0.0, 1.0),
+        }
+    }
+
+    /// Changes `img` where `mask` is not 0.
+    fn apply(&self, img: &mut RgbaImage, mask: &[u8], clarity_radius: u32) {
+        if mask.iter().all(|value| *value == 0) {
+            return;
+        }
+        let mut changed = img.clone();
+        let tone = self.tone.as_ref();
+        apply_colors(&mut changed, &self.adjustments, tone, None, clarity_radius);
+        if let Some(sharpen) = &self.adjustments.sharpen {
+            apply_sharpen_in_place(&mut changed, sharpen);
+        }
+        // Shares of 256, so that a full mask takes over the new value exactly.
+        let shares: [i32; 256] =
+            std::array::from_fn(|value| (value as f32 / 255.0 * self.opacity * 256.0 + 0.5) as i32);
+        let pixels = img.as_chunks_mut::<4>().0.iter_mut();
+        for ((old, new), mask) in pixels.zip(changed.as_chunks::<4>().0).zip(mask) {
+            let share = shares[*mask as usize];
+            for c in 0..3 {
+                let difference = new[c] as i32 - old[c] as i32;
+                old[c] = (old[c] as i32 + ((difference * share + 128) >> 8)) as u8;
+            }
+        }
+    }
+}
+
 /// Steps 4 to 9, which run for every change.
 fn finish_frame(
     mut img: RgbaImage,
     adjustments: &QuickFixAdjustments,
     lut_buffer: Option<(&[f32], u32)>,
+    layers: &[&Layer],
+    masks: &[Arc<Vec<u8>>],
 ) -> (Vec<u8>, u32, u32, Vec<u32>) {
-    // 4. - 6. Exposure, color and curves
-    if let Some(tone) = ToneTables::new(adjustments) {
-        tone.apply(&mut img);
-    }
-
-    // 6.5 Saturation
-    if let Some(color) = &adjustments.color {
-        apply_saturation_in_place(&mut img, color);
-    }
-
-    // 7. HSL
-    if let Some(hsl) = &adjustments.hsl {
-        apply_hsl_in_place(&mut img, hsl);
-    }
-
-    // Get dimensions for vignette/others
     let (w, h) = img.dimensions();
+    let radius = clarity_radius(w, h);
+    let tone = ToneTables::new(adjustments);
+    apply_colors(&mut img, adjustments, tone.as_ref(), lut_buffer, radius);
 
-    // 7.5 Split Toning
-    if let Some(st) = &adjustments.split_toning {
-        apply_split_toning_in_place(&mut img, st);
-    }
-
-    // 7.6 Dehaze
-    if let Some(dehaze) = &adjustments.dehaze {
-        apply_dehaze_in_place(&mut img, dehaze);
-    }
-
-    // 7.7 Clarity
-    if let Some(clarity) = &adjustments.clarity {
-        apply_clarity_in_place(&mut img, clarity);
-    }
-
-    // 8. LUT
-    if let (Some(lut_settings), Some((lut_data, lut_size))) = (&adjustments.lut, lut_buffer) {
-        apply_lut_in_place(&mut img, lut_data, lut_size, lut_settings);
+    // 8.2 Layers
+    for (layer, mask) in layers.iter().zip(masks) {
+        ReadyLayer::new(layer).apply(&mut img, mask, radius);
     }
 
     // 8.5 Vignette
@@ -277,6 +451,11 @@ fn finish_frame(
     (raw, w, h, histogram)
 }
 
+/// Reach of the Gaussian kernel used by `image::imageops::blur`.
+fn sharpen_reach(sharpen: &SharpenSettings) -> i32 {
+    (sharpen.radius.max(0.1) * 2.0).ceil() as i32 + 1
+}
+
 pub fn final_render_tiled(
     data: &[u8],
     source_width: u32,
@@ -284,21 +463,54 @@ pub fn final_render_tiled(
     adjustments: &QuickFixAdjustments,
     lut_buffer: Option<(&[f32], u32)>,
 ) -> Result<(Vec<u8>, u32, u32), String> {
+    let images = Images::new();
+    final_render_with_images(
+        data,
+        source_width,
+        source_height,
+        adjustments,
+        lut_buffer,
+        &images,
+    )
+}
+
+/// Renders a photo in full size. `images` are those that adjustments refer to, see
+/// [`QuickFixAdjustments::image_names`].
+pub fn final_render_with_images(
+    data: &[u8],
+    source_width: u32,
+    source_height: u32,
+    adjustments: &QuickFixAdjustments,
+    lut_buffer: Option<(&[f32], u32)>,
+    images: &Images,
+) -> Result<(Vec<u8>, u32, u32), String> {
     // Only cropping changes the size; rotation, geometry and distortion keep it.
     let (crop_x, crop_y, final_w, final_h) = match &adjustments.crop {
         Some(crop) => crop_region(source_width, source_height, crop),
         None => (0, 0, source_width, source_height),
     };
     let (crop_off_x, crop_off_y) = (crop_x as i32, crop_y as i32);
+    let map = SourceMap::new(source_width, source_height, adjustments);
 
     // Convert source to image for random access
     // Note: This allocation is unavoidable unless we use raw pointers/unsafe heavily for the source.
-    let source_img =
+    let mut source_img =
         ImageBuffer::<Rgba<u8>, Vec<u8>>::from_vec(source_width, source_height, data.to_vec())
             .ok_or("Invalid source buffer")?;
+    if let Some(retouch) = &adjustments.retouch {
+        crate::retouch::apply(&mut source_img, retouch, images);
+    }
 
-    // Tiling config
-    let tile_size: u32 = 512;
+    let mut drawings = Drawings::default();
+    let size = (source_width, source_height);
+    let layers: Vec<(ReadyLayer, Mask)> = active_layers(adjustments)
+        .into_iter()
+        .map(|layer| {
+            let mask = Mask::new(&layer.mask, size, images, &mut drawings);
+            (ReadyLayer::new(layer), mask)
+        })
+        .collect();
+
     // Only effects that look at neighbouring pixels need a border around each tile.
     let clarity_radius = clarity_radius(final_w, final_h);
     let mut padding: i32 = 0;
@@ -309,64 +521,22 @@ pub fn final_render_tiled(
         padding += clarity_radius as i32;
     }
     if let Some(sharpen) = &adjustments.sharpen {
-        // Reach of the Gaussian kernel used by `image::imageops::blur`.
-        padding += (sharpen.radius.max(0.1) * 2.0).ceil() as i32 + 1;
+        padding += sharpen_reach(sharpen);
     }
+    for (layer, _) in &layers {
+        if layer.adjustments.clarity.is_some() {
+            padding += clarity_radius as i32;
+        }
+        if let Some(sharpen) = &layer.adjustments.sharpen {
+            padding += sharpen_reach(sharpen);
+        }
+    }
+    // Larger tiles if the borders would be most of the work.
+    let tile_size = (padding as u32 * 2).clamp(512, 2048);
     let noise = adjustments.grain.as_ref().and_then(grain_noise);
     let tone = ToneTables::new(adjustments);
-
-    let d_matrix = if let Some(geo) = &adjustments.geometry {
-        let v = clamp(geo.vertical.unwrap_or(0.0), -1.0, 1.0);
-        let h = clamp(geo.horizontal.unwrap_or(0.0), -1.0, 1.0);
-        if v.abs() > 1e-5 || h.abs() > 1e-5 {
-            let corners = crate::geometry::calculate_distortion_state(v, h);
-            Some(crate::geometry::calculate_homography_from_unit_square(
-                &corners,
-            ))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    // Rotate helpers
-    let (cos_a, sin_a, src_cx, src_cy) = if let Some(crop) = &adjustments.crop {
-        if let Some(rot) = crop.rotation {
-            let angle_rad = -rot.to_radians();
-            (
-                angle_rad.cos(),
-                angle_rad.sin(),
-                source_width as f32 / 2.0,
-                source_height as f32 / 2.0,
-            )
-        } else {
-            (
-                1.0,
-                0.0,
-                source_width as f32 / 2.0,
-                source_height as f32 / 2.0,
-            )
-        }
-    } else {
-        (
-            1.0,
-            0.0,
-            source_width as f32 / 2.0,
-            source_height as f32 / 2.0,
-        )
-    };
-
-    let flips = adjustments
-        .geometry
-        .as_ref()
-        .is_some_and(|g| g.flip_horizontal.unwrap_or(false) || g.flip_vertical.unwrap_or(false));
-    let distorts = adjustments
-        .distortion
-        .as_ref()
-        .is_some_and(|d| d.k1.abs() > 1e-5 || d.k2.abs() > 1e-5);
     // Without a geometric change pixels are copied instead of resampled.
-    let resamples = d_matrix.is_some() || flips || distorts || sin_a.abs() > 1e-6 || cos_a < 0.0;
+    let resamples = map.resamples();
 
     let render_tile = |x: u32, y: u32| -> RgbaImage {
         let limit_w = std::cmp::min(tile_size, final_w - x);
@@ -390,115 +560,20 @@ pub fn final_render_tiled(
                 let global_out_x = (pad_x + tx).clamp(0, final_w as i32 - 1);
                 let global_out_y = (pad_y + ty).clamp(0, final_h as i32 - 1);
 
-                // 1. Map Final -> Rotated (Reverse Crop)
-                // Rotated Space has same origin, just offset by the crop.
-                let r_x = global_out_x + crop_off_x;
-                let r_y = global_out_y + crop_off_y;
-
                 if !resamples {
-                    let pixel = get_pixel_clamped(&source_img, r_x, r_y);
+                    let (x, y) = (global_out_x + crop_off_x, global_out_y + crop_off_y);
+                    let pixel = get_pixel_clamped(&source_img, x, y);
                     tile_buffer.put_pixel(tx as u32, ty as u32, pixel);
                     continue;
                 }
 
-                // 2. Map Rotated -> Geometry Output (Reverse Rotation)
-                // Rotation is around center of image.
-                // Image Size is Source Size.
-                // output coords relative to center:
-                // Sample positions are pixel centers.
-                let dx = r_x as f32 + 0.5 - src_cx;
-                let dy = r_y as f32 + 0.5 - src_cy;
-
-                // Backwards rotation (dest -> src)
-                // src_x = x * cos - y * sin (if mapping dest to source for "Rotate by Theta")
-                // In apply_crop_rotate: src_dx = dx * cos + dy * sin. (using -angle)
-                // Here we use the precomputed cos/sin which were already for -angle.
-                let g_u = dx * cos_a + dy * sin_a + src_cx;
-                let g_v = -dx * sin_a + dy * cos_a + src_cy;
-
-                // 3. Map Geometry Output -> Distorted Input (Reverse Geometry/Homography)
-                // In apply_geometry: Output UV -> Matrix -> Source UV.
-                // So we map g_u, g_v (which are pixels) to UV.
-                let u_norm = g_u / source_width as f32;
-                let v_norm = g_v / source_height as f32;
-
-                let mut s_u = u_norm;
-                let mut s_v = v_norm;
-
-                if let Some(matrix) = &d_matrix {
-                    // Homography
-                    let src_x_h = matrix[0] * u_norm + matrix[1] * v_norm + matrix[2];
-                    let src_y_h = matrix[3] * u_norm + matrix[4] * v_norm + matrix[5];
-                    let src_z_h = matrix[6] * u_norm + matrix[7] * v_norm + matrix[8];
-
-                    if src_z_h.abs() > 1e-6 {
-                        s_u = src_x_h / src_z_h;
-                        s_v = src_y_h / src_z_h;
-                    } else {
-                        s_u = src_x_h;
-                        s_v = src_y_h;
-                    }
-
-                    // Handle flips in Geometry step?
-                    let flip_h = adjustments
-                        .geometry
-                        .as_ref()
-                        .is_some_and(|g| g.flip_horizontal.unwrap_or(false));
-                    let flip_v = adjustments
-                        .geometry
-                        .as_ref()
-                        .is_some_and(|g| g.flip_vertical.unwrap_or(false));
-                    if flip_h {
-                        s_u = 1.0 - s_u;
-                    }
-                    if flip_v {
-                        s_v = 1.0 - s_v;
-                    }
+                let [u, v] = map.position(global_out_x, global_out_y);
+                let final_px = if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                    Rgba([0, 0, 0, 0])
                 } else {
-                    // Even without homography, flips might be active in "Geometry" settings
-                    let flip_h = adjustments
-                        .geometry
-                        .as_ref()
-                        .is_some_and(|g| g.flip_horizontal.unwrap_or(false));
-                    let flip_v = adjustments
-                        .geometry
-                        .as_ref()
-                        .is_some_and(|g| g.flip_vertical.unwrap_or(false));
-                    if flip_h {
-                        s_u = 1.0 - s_u;
-                    }
-                    if flip_v {
-                        s_v = 1.0 - s_v;
-                    }
-                }
-
-                // 4. Map Distorted -> Source (Reverse Lens Distortion)
-                // apply_lens_distortion: OUTPUT UV -> Formula -> INPUT UV.
-                let mut src_u_final = s_u;
-                let mut src_v_final = s_v;
-
-                if let Some(dist) = &adjustments.distortion {
-                    if dist.k1.abs() > 1e-5 || dist.k2.abs() > 1e-5 {
-                        let rel_x = s_u - 0.5;
-                        let rel_y = s_v - 0.5;
-                        let r2 = rel_x * rel_x + rel_y * rel_y;
-                        let scaling = 1.0 + dist.k1 * r2 + dist.k2 * r2 * r2;
-                        src_u_final = 0.5 + rel_x * scaling;
-                        src_v_final = 0.5 + rel_y * scaling;
-                    }
-                }
-
-                // 5. Sample
-                let final_px =
-                    if !(0.0..=1.0).contains(&src_u_final) || !(0.0..=1.0).contains(&src_v_final) {
-                        Rgba([0, 0, 0, 0])
-                    } else {
-                        sample_bicubic(
-                            &source_img,
-                            src_u_final * source_width as f32,
-                            src_v_final * source_height as f32,
-                        )
-                    };
+                    let (x, y) = (u * source_width as f32, v * source_height as f32);
+                    sample_bicubic(&source_img, x, y)
+                };
 
                 tile_buffer.put_pixel(tx as u32, ty as u32, final_px);
             }
@@ -510,26 +585,20 @@ pub fn final_render_tiled(
         if let Some(denoise) = &adjustments.denoise {
             apply_denoise_in_place(&mut tile_buffer, denoise);
         }
-        if let Some(tone) = &tone {
-            tone.apply(&mut tile_buffer);
-        }
-        if let Some(color) = &adjustments.color {
-            apply_saturation_in_place(&mut tile_buffer, color);
-        }
-        if let Some(hsl) = &adjustments.hsl {
-            apply_hsl_in_place(&mut tile_buffer, hsl);
-        }
-        if let Some(st) = &adjustments.split_toning {
-            apply_split_toning_in_place(&mut tile_buffer, st);
-        }
-        if let Some(dehaze) = &adjustments.dehaze {
-            apply_dehaze_in_place(&mut tile_buffer, dehaze);
-        }
-        if let Some(clarity) = &adjustments.clarity {
-            apply_clarity_with_radius(&mut tile_buffer, clarity, clarity_radius);
-        }
-        if let (Some(lut_settings), Some((lut_data, lut_size))) = (&adjustments.lut, lut_buffer) {
-            apply_lut_in_place(&mut tile_buffer, lut_data, lut_size, lut_settings);
+        // Masks look at the photo without color adjustments.
+        let masks: Vec<Vec<u8>> = layers
+            .iter()
+            .map(|(_, mask)| mask.values(&tile_buffer, &map, pad_x, pad_y))
+            .collect();
+        apply_colors(
+            &mut tile_buffer,
+            adjustments,
+            tone.as_ref(),
+            lut_buffer,
+            clarity_radius,
+        );
+        for ((layer, _), mask) in layers.iter().zip(&masks) {
+            layer.apply(&mut tile_buffer, mask, clarity_radius);
         }
 
         // Vignette needs Global coords: (pad_x, pad_y) are the global coords of the top-left of this tile.
@@ -1873,15 +1942,6 @@ fn gaussian_windows(sigma: f32, length: usize) -> Vec<(usize, Vec<f32>)> {
         .collect()
 }
 
-pub(crate) fn apply_clarity_in_place(img: &mut RgbaImage, settings: &ClaritySettings) {
-    if settings.amount.abs() < 1e-4 {
-        return;
-    }
-
-    let radius = clarity_radius(img.width(), img.height());
-    apply_clarity_with_radius(img, settings, radius);
-}
-
 /// Local contrast radius for a frame. It depends on the whole frame, never on a tile.
 fn clarity_radius(width: u32, height: u32) -> u32 {
     (width.min(height) as f32 / 64.0).clamp(8.0, 100.0) as u32
@@ -2534,7 +2594,8 @@ mod tests {
         }
 
         let settings = ClaritySettings { amount: 0.5 };
-        apply_clarity_in_place(&mut img, &settings);
+        let radius = clarity_radius(img.width(), img.height());
+        apply_clarity_with_radius(&mut img, &settings, radius);
 
         // Center pixel (10,10) is 150. Surround is 100.
         // Blur will average them (e.g. 125).
@@ -2915,6 +2976,138 @@ mod tests {
             }
             assert!(pipeline.kept.len() <= PreviewPipeline::KEPT_IMAGES);
         }
+    }
+
+    /// Repairs, an image as a mask, and layers of all kinds on a turned and cropped photo.
+    const EVERYTHING: &str = r#"{
+        "crop":{"rotation":4.0,"rect":{"x":0.1,"y":0.1,"width":0.7,"height":0.75}},
+        "geometry":{"horizontal":0.1,"flipHorizontal":true},
+        "distortion":{"k1":0.05,"k2":0.0},
+        "exposure":{"exposure":0.2},
+        "retouch":[
+            {"type":"heal","strokes":[{"points":[0.4,0.4,0.5,0.45],"radius":0.03}],"offset":[0.2,0.1]},
+            {"type":"patch","image":"patch","rect":[0.6,0.5,0.1,0.2]}],
+        "layers":[
+            {"adjustments":{"exposure":{"exposure":-0.8},"clarity":{"amount":0.4}},
+             "mask":[{"type":"linear","from":[0.5,0.2],"to":[0.5,0.7]},
+                     {"type":"luma","min":0.2,"max":0.9,"feather":0.1,"op":"intersect"}]},
+            {"opacity":0.6,"adjustments":{"color":{"saturation":0.5},"sharpen":{"amount":0.5,"radius":1.5,"threshold":0}},
+             "mask":[{"type":"image","image":"subject"},
+                     {"type":"brush","strokes":[{"points":[0.3,0.3,0.7,0.6],"radius":0.05,"hardness":0.5}],"op":"subtract"}]},
+            {"adjustments":{"color":{"temperature":0.4}},
+             "mask":[{"type":"radial","center":[0.5,0.5],"radius":[0.2,0.1],"angle":30,"feather":0.6,"invert":true}]}]
+    }"#;
+
+    fn named_images() -> Images {
+        let patch = RgbaImage::from_pixel(30, 40, Rgba([200, 40, 90, 200]));
+        let subject = RgbaImage::from_fn(70, 53, |x, y| {
+            Rgba([if x > 20 && y > 20 { 255 } else { 0 }, 0, 0, 255])
+        });
+        [("patch", patch), ("subject", subject)]
+            .map(|(name, image)| (name.to_string(), Arc::new(image)))
+            .into()
+    }
+
+    #[test]
+    fn layers_and_repairs_look_the_same_in_preview_and_export() {
+        let (width, height) = (700, 530);
+        // The export samples a photo once and the preview once per step, which only gives
+        // the same result without fine details.
+        let data: Vec<u8> = (0..height)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .flat_map(|(x, y)| [(x / 4) as u8, (y / 3) as u8, 60 + ((x + y) / 10) as u8, 255])
+            .collect();
+        let adjustments: QuickFixAdjustments = serde_json::from_str(EVERYTHING).unwrap();
+        assert_eq!(adjustments.image_names(), ["patch", "subject"]);
+        let images = named_images();
+        let (tiled, w, h) =
+            final_render_with_images(&data, width, height, &adjustments, None, &images).unwrap();
+        let mut pipeline = PreviewPipeline::default();
+        for (name, image) in &images {
+            pipeline.set_image(name, image.as_ref().clone());
+        }
+        let (preview, pw, ph, _) = pipeline
+            .process(&data, width, height, &adjustments, None)
+            .unwrap();
+        assert_eq!((w, h), (pw, ph));
+        // Single pixels differ at the hard edges of the patch and the image.
+        let different = tiled
+            .iter()
+            .zip(&preview)
+            .filter(|(a, b)| a.abs_diff(**b) > 4);
+        let share = different.count() as f32 / tiled.len() as f32;
+        assert!(share < 0.004, "{share}");
+    }
+
+    #[test]
+    fn kept_masks_do_not_change_the_result() {
+        let data = gradient(120, 90);
+        let mut pipeline = PreviewPipeline::default();
+        let json = |exposure: f32, y: f32, saturation: f32| {
+            format!(
+                r#"{{"exposure":{{"exposure":{exposure}}},"layers":[
+                {{"adjustments":{{"color":{{"saturation":{saturation}}}}},
+                  "mask":[{{"type":"luma","min":0.3,"max":1}},
+                          {{"op":"subtract","type":"radial","center":[0.5,{y}],"radius":[0.2,0.2]}}]}}]}}"#
+            )
+        };
+        for (exposure, y, saturation) in [
+            (0.0, 0.5, 0.5),
+            (0.4, 0.5, 0.5),
+            (0.4, 0.2, 0.5),
+            (0.4, 0.2, -1.0),
+            (0.0, 0.5, 0.5),
+        ] {
+            let adjustments = serde_json::from_str(&json(exposure, y, saturation)).unwrap();
+            let kept = pipeline
+                .process(&data, 120, 90, &adjustments, None)
+                .unwrap();
+            let plain = process_frame_internal(&data, 120, 90, &adjustments, None).unwrap();
+            assert_eq!(kept, plain);
+        }
+        assert_eq!(pipeline.masks.len(), 2);
+    }
+
+    #[test]
+    fn a_full_layer_is_like_an_adjustment_of_the_photo() {
+        let data = gradient(90, 60);
+        let render = |json: &str| {
+            let adjustments = serde_json::from_str(json).unwrap();
+            process_frame_internal(&data, 90, 60, &adjustments, None)
+                .unwrap()
+                .0
+        };
+        let effect = r#"{"exposure":{"exposure":0.5},"hsl":{"red":{"hue":0.2,"saturation":0.3,"luminance":0.1}}}"#;
+        let layer = |rest: &str| {
+            render(&format!(
+                r#"{{"layers":[{{"adjustments":{effect}{rest}}}]}}"#
+            ))
+        };
+        assert_eq!(layer(""), render(effect));
+        assert_eq!(layer(r#","enabled":false"#), data);
+        assert_eq!(layer(r#","opacity":0"#), data);
+        assert_eq!(
+            layer(r#","mask":[{"type":"image","image":"missing"}]"#),
+            data
+        );
+    }
+
+    #[test]
+    fn the_mask_of_a_layer_has_the_size_of_the_cropped_photo() {
+        let data = gradient(100, 80);
+        let adjustments: QuickFixAdjustments = serde_json::from_str(
+            r#"{"crop":{"rect":{"x":0.5,"y":0,"width":0.5,"height":1}},
+                "layers":[{"mask":[{"type":"linear","from":[0.749,0],"to":[0.751,0]}]}]}"#,
+        )
+        .unwrap();
+        let mut pipeline = PreviewPipeline::default();
+        let (mask, w, h) = pipeline
+            .layer_mask(&data, 100, 80, &adjustments, 0)
+            .unwrap();
+        assert_eq!((w, h, mask[10], mask[40]), (50, 80, 255, 0));
+        assert!(pipeline
+            .layer_mask(&data, 100, 80, &adjustments, 1)
+            .is_err());
     }
 
     #[test]
