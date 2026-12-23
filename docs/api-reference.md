@@ -141,6 +141,8 @@ interface ExposureSettings {
 interface ColorSettings {
   temperature?: number; // -1.0 (Cool) to 1.0 (Warm)
   tint?: number;        // -1.0 (Green) to 1.0 (Magenta)
+  saturation?: number;  // -1.0 (gray) to 1.0 (twice as colorful)
+  vibrance?: number;    // -1.0 to 1.0, changes pale colors more than strong ones
 }
 ```
 

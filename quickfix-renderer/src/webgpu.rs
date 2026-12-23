@@ -12,7 +12,7 @@ use wgpu::util::DeviceExt;
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 struct SettingsUniform {
     homography_matrix: [[f32; 4]; 3], // 48 bytes (3 vec3s aligned to vec4)
-    geo_padding: f32,                 // 4 bytes
+    saturation: f32,                  // 4 bytes
     flip_vertical: f32,
     flip_horizontal: f32,
     crop_rotation: f32,
@@ -36,8 +36,7 @@ struct SettingsUniform {
     st_highlight_hue: f32,
     st_highlight_sat: f32,
     st_balance: f32,
-    /// Padding to match WGSL alignment (144 bytes used + 1 padding + 2 distortion + 1 align = 160)
-    _padding: f32,
+    vibrance: f32,
     distortion_k1: f32,
     distortion_k2: f32,
     hsl_enabled: f32,
@@ -514,7 +513,12 @@ impl Renderer for WebGpuRenderer {
 
         let uniforms = SettingsUniform {
             homography_matrix: mat,
-            geo_padding: 0.0,
+            saturation: settings
+                .color
+                .as_ref()
+                .and_then(|c| c.saturation)
+                .unwrap_or(0.0)
+                .clamp(-1.0, 1.0),
             flip_vertical: if settings
                 .geometry
                 .as_ref()
@@ -592,7 +596,6 @@ impl Renderer for WebGpuRenderer {
                 .unwrap_or(0.0),
             denoise_color: settings.denoise.as_ref().map(|d| d.color).unwrap_or(0.0),
             curves_intensity: settings.curves.as_ref().map(|c| c.intensity).unwrap_or(1.0),
-            // _padding: 0.0, // Removed duplicate
             st_shadow_hue: settings
                 .split_toning
                 .as_ref()
@@ -618,7 +621,12 @@ impl Renderer for WebGpuRenderer {
                 .as_ref()
                 .map(|s| s.balance)
                 .unwrap_or(0.0),
-            _padding: 0.0,
+            vibrance: settings
+                .color
+                .as_ref()
+                .and_then(|c| c.vibrance)
+                .unwrap_or(0.0)
+                .clamp(-1.0, 1.0),
             distortion_k1: settings.distortion.as_ref().map(|d| d.k1).unwrap_or(0.0),
             distortion_k2: settings.distortion.as_ref().map(|d| d.k2).unwrap_or(0.0),
             hsl_enabled: if settings.hsl.is_some() { 1.0 } else { 0.0 },
@@ -1053,7 +1061,12 @@ impl Renderer for WebGpuRenderer {
 
         let uniforms = SettingsUniform {
             homography_matrix: mat,
-            geo_padding: 0.0,
+            saturation: settings
+                .color
+                .as_ref()
+                .and_then(|c| c.saturation)
+                .unwrap_or(0.0)
+                .clamp(-1.0, 1.0),
             flip_vertical: if settings
                 .geometry
                 .as_ref()
@@ -1127,7 +1140,6 @@ impl Renderer for WebGpuRenderer {
                 .unwrap_or(0.0),
             denoise_color: settings.denoise.as_ref().map(|d| d.color).unwrap_or(0.0),
             curves_intensity: settings.curves.as_ref().map(|c| c.intensity).unwrap_or(1.0),
-            // _padding: 0.0, // Removed duplicate
             st_shadow_hue: settings
                 .split_toning
                 .as_ref()
@@ -1153,7 +1165,12 @@ impl Renderer for WebGpuRenderer {
                 .as_ref()
                 .map(|s| s.balance)
                 .unwrap_or(0.0),
-            _padding: 0.0,
+            vibrance: settings
+                .color
+                .as_ref()
+                .and_then(|c| c.vibrance)
+                .unwrap_or(0.0)
+                .clamp(-1.0, 1.0),
             distortion_k1: settings.distortion.as_ref().map(|d| d.k1).unwrap_or(0.0),
             distortion_k2: settings.distortion.as_ref().map(|d| d.k2).unwrap_or(0.0),
             hsl_enabled: if settings.hsl.is_some() { 1.0 } else { 0.0 },

@@ -666,6 +666,24 @@ impl WebGlRenderer {
             settings.color.as_ref().and_then(|c| c.tint).unwrap_or(0.0),
         );
         gl.uniform_1_f32(
+            loc("u_saturation").as_ref(),
+            settings
+                .color
+                .as_ref()
+                .and_then(|c| c.saturation)
+                .unwrap_or(0.0)
+                .clamp(-1.0, 1.0),
+        );
+        gl.uniform_1_f32(
+            loc("u_vibrance").as_ref(),
+            settings
+                .color
+                .as_ref()
+                .and_then(|c| c.vibrance)
+                .unwrap_or(0.0)
+                .clamp(-1.0, 1.0),
+        );
+        gl.uniform_1_f32(
             loc("u_grain_amount").as_ref(),
             settings.grain.as_ref().map(|g| g.amount).unwrap_or(0.0),
         );

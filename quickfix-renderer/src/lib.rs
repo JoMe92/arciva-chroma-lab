@@ -95,6 +95,10 @@ pub struct ExposureSettings {
 pub struct ColorSettings {
     pub temperature: Option<f32>,
     pub tint: Option<f32>,
+    /// From -1 (gray) to 1 (twice as colorful).
+    pub saturation: Option<f32>,
+    /// Like the saturation, but the paler a color is, the more it changes.
+    pub vibrance: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -279,6 +283,8 @@ export interface ExposureSettings {
 export interface ColorSettings {
     temperature?: number;
     tint?: number;
+    saturation?: number;
+    vibrance?: number;
 }
 
 export interface GrainSettings {
