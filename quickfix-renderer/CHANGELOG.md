@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.4.4...v0.5.0) (2026-12-23)
+
+
+### Features
+
+* add saturation and vibrance ([#86](https://github.com/JoMe92/arciva-chroma-lab/issues/86)) ([e7a0625](https://github.com/JoMe92/arciva-chroma-lab/commit/e7a0625f39c01386552f1ae30f423152507d9725))
+
 ## [0.4.4](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.4.3...v0.4.4) (2026-12-22)
 
 
