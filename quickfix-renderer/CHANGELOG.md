@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.5.0...v0.6.0) (2026-12-23)
+
+
+### Features
+
+* layers with masks, clone, heal and patches ([#88](https://github.com/JoMe92/arciva-chroma-lab/issues/88)) ([4014f26](https://github.com/JoMe92/arciva-chroma-lab/commit/4014f2655756e23f505e37824be507ea3076619b))
+
 ## [0.5.0](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.4.4...v0.5.0) (2026-12-23)
 
 
