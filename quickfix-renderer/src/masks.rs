@@ -108,6 +108,11 @@ pub struct MaskPart {
 /// Images that adjustments refer to by name.
 pub type Images = HashMap<String, Arc<RgbaImage>>;
 
+/// An image for [`Images`] from RGBA pixels. None if their number does not fit.
+pub fn named_image(width: u32, height: u32, rgba: Vec<u8>) -> Option<Arc<RgbaImage>> {
+    RgbaImage::from_raw(width, height, rgba).map(Arc::new)
+}
+
 #[inline(always)]
 fn smooth(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
