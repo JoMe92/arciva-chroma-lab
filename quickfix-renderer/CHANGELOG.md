@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.6.0...v0.7.0) (2026-12-24)
+
+
+### Features
+
+* add levels, color wheels, black and white, point colors and texture ([#90](https://github.com/JoMe92/arciva-chroma-lab/issues/90)) ([7fcfc39](https://github.com/JoMe92/arciva-chroma-lab/commit/7fcfc3962a8c5c780785446d290c52df87026a6d))
+
 ## [0.6.0](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.5.0...v0.6.0) (2026-12-23)
 
 
