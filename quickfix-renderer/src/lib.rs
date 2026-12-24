@@ -228,9 +228,11 @@ impl Default for ColorGradingSettings {
 }
 
 /// Shades of gray instead of colors. Each value makes a color darker (-1) or brighter (1).
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BlackWhiteSettings {
+    /// Switched off, the photo keeps its colors and the settings their values.
+    pub enabled: bool,
     pub red: f32,
     pub orange: f32,
     pub yellow: f32,
@@ -239,6 +241,22 @@ pub struct BlackWhiteSettings {
     pub blue: f32,
     pub purple: f32,
     pub magenta: f32,
+}
+
+impl Default for BlackWhiteSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            red: 0.0,
+            orange: 0.0,
+            yellow: 0.0,
+            green: 0.0,
+            aqua: 0.0,
+            blue: 0.0,
+            purple: 0.0,
+            magenta: 0.0,
+        }
+    }
 }
 
 /// Changes colors that are similar to one that was picked, given as HSL.
@@ -614,7 +632,7 @@ export interface ColorGradingSettings {
 }
 
 /** Shades of gray. Each value makes a color darker (-1) or brighter (1). */
-export type BlackWhiteSettings = Partial<Record<keyof HslSettings, number>>;
+export type BlackWhiteSettings = { enabled?: boolean } & Partial<Record<keyof HslSettings, number>>;
 
 /** Changes colors that are similar to one that was picked, given as HSL. */
 export interface PointColor {

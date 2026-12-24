@@ -368,7 +368,7 @@ fn apply_colors(
         colors::apply_point_colors(img, points);
     }
     // 7.3 Black and white. The steps below can tint it.
-    if let Some(black_white) = &adjustments.black_white {
+    if let Some(black_white) = adjustments.black_white.as_ref().filter(|b| b.enabled) {
         colors::apply_black_white(img, black_white);
     }
     // 7.4 Color wheels

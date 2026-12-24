@@ -374,6 +374,7 @@ mod tests {
             r#"{"curves":{"intensity":1,"luminance":{"points":[{"x":0,"y":0},{"x":1,"y":1}]}}}"#,
             r#"{"colorGrading":{}}"#,
             r#"{"pointColors":[]}"#,
+            r#"{"blackWhite":{"enabled":false,"red":1}}"#,
             r#"{"pointColors":[{"hue":0,"saturation":0.6,"luminance":0.5}]}"#,
             r#"{"texture":{"amount":0}}"#,
             r#"{"defringe":{"purple":0,"green":0}}"#,
