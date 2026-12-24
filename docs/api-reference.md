@@ -1,11 +1,11 @@
 # Quick Fix Renderer API Reference
 
-This document describes the TypeScript API for the `quickfix-renderer` package. This package provides a high-performance image processing pipeline using Rust and WebAssembly, running on the CPU. Experimental WebGPU and WebGL2 backends exist behind Cargo features and are not part of the npm package.
+This document describes the TypeScript API for the `@JoMe92/quickfix-renderer` package. This package provides a high-performance image processing pipeline using Rust and WebAssembly, running on the CPU. Experimental WebGPU and WebGL2 backends exist behind Cargo features and are not part of the npm package.
 
 ## Installation
 
 ```bash
-pnpm add quickfix-renderer
+pnpm add @JoMe92/quickfix-renderer
 # or
 npm install @JoMe92/quickfix-renderer
 ```
