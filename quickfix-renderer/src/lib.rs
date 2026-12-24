@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
 pub mod api_types;
+mod colors;
 pub mod geometry;
 pub mod lut_parser;
 pub mod masks;
@@ -90,6 +91,12 @@ pub struct ExposureSettings {
     pub contrast: Option<f32>,
     pub highlights: Option<f32>,
     pub shadows: Option<f32>,
+    /// The brightest tones, from -1 (darker) to 1 (brighter).
+    pub whites: Option<f32>,
+    /// The darkest tones, from -1 (darker) to 1 (brighter).
+    pub blacks: Option<f32>,
+    /// The middle, from -1 to 1. Black and white stay.
+    pub brightness: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -148,6 +155,153 @@ pub struct CurvesSettings {
     pub red: Option<ChannelCurve>,
     pub green: Option<ChannelCurve>,
     pub blue: Option<ChannelCurve>,
+    /// Changes the brightness and keeps the color.
+    pub luminance: Option<ChannelCurve>,
+}
+
+/// The tones from `black` to `white` are spread from `out_black` to `out_white`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LevelRange {
+    pub black: f32,
+    pub white: f32,
+    /// More than 1 makes the middle brighter.
+    pub gamma: f32,
+    pub out_black: f32,
+    pub out_white: f32,
+}
+
+impl Default for LevelRange {
+    fn default() -> Self {
+        Self {
+            black: 0.0,
+            white: 1.0,
+            gamma: 1.0,
+            out_black: 0.0,
+            out_white: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LevelsSettings {
+    pub master: Option<LevelRange>,
+    pub red: Option<LevelRange>,
+    pub green: Option<LevelRange>,
+    pub blue: Option<LevelRange>,
+}
+
+/// One color wheel.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GradingWheel {
+    pub hue: f32,        // 0..360
+    pub saturation: f32, // 0..1
+    pub luminance: f32,  // -1..1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ColorGradingSettings {
+    pub shadows: GradingWheel,
+    pub midtones: GradingWheel,
+    pub highlights: GradingWheel,
+    pub global: GradingWheel,
+    /// How much the three parts overlap, from 0 to 1.
+    pub blending: f32,
+    /// More than 0 makes more tones shadows, less than 0 highlights.
+    pub balance: f32,
+}
+
+impl Default for ColorGradingSettings {
+    fn default() -> Self {
+        Self {
+            shadows: GradingWheel::default(),
+            midtones: GradingWheel::default(),
+            highlights: GradingWheel::default(),
+            global: GradingWheel::default(),
+            blending: 0.5,
+            balance: 0.0,
+        }
+    }
+}
+
+/// Shades of gray instead of colors. Each value makes a color darker (-1) or brighter (1).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BlackWhiteSettings {
+    pub red: f32,
+    pub orange: f32,
+    pub yellow: f32,
+    pub green: f32,
+    pub aqua: f32,
+    pub blue: f32,
+    pub purple: f32,
+    pub magenta: f32,
+}
+
+/// Changes colors that are similar to one that was picked, given as HSL.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PointColor {
+    pub hue: f32,        // 0..360
+    pub saturation: f32, // 0..1
+    pub luminance: f32,  // 0..1
+    /// Colors further away than this do not change.
+    pub hue_range: f32, // degrees
+    pub saturation_range: f32,
+    pub luminance_range: f32,
+    // From -1 to 1, like those of `HslRangeSettings`.
+    pub hue_shift: f32,
+    pub saturation_shift: f32,
+    pub luminance_shift: f32,
+    /// How much similar colors become the picked one, from 0 to 1. Evens out skin.
+    pub uniformity: f32,
+}
+
+impl Default for PointColor {
+    fn default() -> Self {
+        Self {
+            hue: 0.0,
+            saturation: 0.0,
+            luminance: 0.0,
+            hue_range: 30.0,
+            saturation_range: 0.5,
+            luminance_range: 0.5,
+            hue_shift: 0.0,
+            saturation_shift: 0.0,
+            luminance_shift: 0.0,
+            uniformity: 0.0,
+        }
+    }
+}
+
+impl PointColor {
+    pub(crate) fn changes(&self) -> bool {
+        let shifts = [
+            self.hue_shift,
+            self.saturation_shift,
+            self.luminance_shift,
+            self.uniformity,
+        ];
+        shifts.iter().any(|shift| *shift != 0.0)
+    }
+}
+
+/// Removes color fringes at strong edges, from 0 to 1.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DefringeSettings {
+    pub purple: f32,
+    pub green: f32,
+}
+
+/// Contrast of fine structures, between sharpening and clarity.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextureSettings {
+    pub amount: f32, // -1.0 to 1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -201,6 +355,13 @@ pub struct QuickFixAdjustments {
     pub dehaze: Option<DehazeSettings>,
     pub distortion: Option<LensDistortionSettings>,
 
+    pub levels: Option<LevelsSettings>,
+    pub color_grading: Option<ColorGradingSettings>,
+    pub black_white: Option<BlackWhiteSettings>,
+    pub point_colors: Option<Vec<PointColor>>,
+    pub texture: Option<TextureSettings>,
+    pub defringe: Option<DefringeSettings>,
+
     /// Repairs of single places, applied before everything else.
     pub retouch: Option<Vec<retouch::Retouch>>,
     /// Adjustments of parts of the photo, the lowest layer first.
@@ -219,6 +380,11 @@ pub struct LayerAdjustments {
     pub dehaze: Option<DehazeSettings>,
     pub clarity: Option<ClaritySettings>,
     pub sharpen: Option<SharpenSettings>,
+    pub levels: Option<LevelsSettings>,
+    pub color_grading: Option<ColorGradingSettings>,
+    pub black_white: Option<BlackWhiteSettings>,
+    pub point_colors: Option<Vec<PointColor>>,
+    pub texture: Option<TextureSettings>,
 }
 
 impl LayerAdjustments {
@@ -231,6 +397,11 @@ impl LayerAdjustments {
             && self.dehaze.is_none()
             && self.clarity.is_none()
             && self.sharpen.is_none()
+            && self.levels.is_none()
+            && self.color_grading.is_none()
+            && self.black_white.is_none()
+            && self.point_colors.is_none()
+            && self.texture.is_none()
     }
 
     pub(crate) fn to_adjustments(&self) -> QuickFixAdjustments {
@@ -244,6 +415,11 @@ impl LayerAdjustments {
             dehaze: layer.dehaze,
             clarity: layer.clarity,
             sharpen: layer.sharpen,
+            levels: layer.levels,
+            color_grading: layer.color_grading,
+            black_white: layer.black_white,
+            point_colors: layer.point_colors,
+            texture: layer.texture,
             ..Default::default()
         }
     }
@@ -287,6 +463,9 @@ pub struct SharpenSettings {
     pub amount: f32,    // 0.0 to 1.0 (or higher)
     pub radius: f32,    // 0.0 to ... px
     pub threshold: f32, // 0.0 to 255.0
+    /// From 0 (everything) to 1 (only strong edges).
+    #[serde(default)]
+    pub masking: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -355,6 +534,11 @@ export interface ExposureSettings {
     highlight_saturation?: number;
     shadows?: number;
     shadow_saturation?: number;
+    /** The brightest and the darkest tones, from -1 (darker) to 1 (brighter). */
+    whites?: number;
+    blacks?: number;
+    /** The middle, from -1 to 1. Black and white stay. */
+    brightness?: number;
 }
 
 export interface ColorSettings {
@@ -388,6 +572,78 @@ export interface CurvesSettings {
     red?: ChannelCurve;
     green?: ChannelCurve;
     blue?: ChannelCurve;
+    /** Changes the brightness and keeps the color. */
+    luminance?: ChannelCurve;
+}
+
+/** The tones from `black` to `white` are spread from `outBlack` to `outWhite`. */
+export interface LevelRange {
+    black?: number;
+    white?: number;
+    /** More than 1 makes the middle brighter. */
+    gamma?: number;
+    outBlack?: number;
+    outWhite?: number;
+}
+
+export interface LevelsSettings {
+    master?: LevelRange;
+    red?: LevelRange;
+    green?: LevelRange;
+    blue?: LevelRange;
+}
+
+export interface GradingWheel {
+    /** From 0 to 360. */
+    hue?: number;
+    /** From 0 to 1. */
+    saturation?: number;
+    /** From -1 to 1. */
+    luminance?: number;
+}
+
+export interface ColorGradingSettings {
+    shadows?: GradingWheel;
+    midtones?: GradingWheel;
+    highlights?: GradingWheel;
+    global?: GradingWheel;
+    /** How much the three parts overlap, from 0 to 1. The default is 0.5. */
+    blending?: number;
+    /** More than 0 makes more tones shadows, less than 0 highlights. */
+    balance?: number;
+}
+
+/** Shades of gray. Each value makes a color darker (-1) or brighter (1). */
+export type BlackWhiteSettings = Partial<Record<keyof HslSettings, number>>;
+
+/** Changes colors that are similar to one that was picked, given as HSL. */
+export interface PointColor {
+    /** From 0 to 360. */
+    hue: number;
+    saturation: number;
+    luminance: number;
+    /** Colors further away do not change. In degrees, 30 by default. */
+    hueRange?: number;
+    /** 0.5 by default. */
+    saturationRange?: number;
+    luminanceRange?: number;
+    /** From -1 to 1. */
+    hueShift?: number;
+    saturationShift?: number;
+    luminanceShift?: number;
+    /** How much similar colors become the picked one, from 0 to 1. */
+    uniformity?: number;
+}
+
+/** Removes color fringes at strong edges, from 0 to 1. */
+export interface DefringeSettings {
+    purple?: number;
+    green?: number;
+}
+
+export interface TextureSettings {
+    /** From -1 to 1. */
+    amount: number;
 }
 
 export interface HslRangeSettings {
@@ -426,6 +682,8 @@ export interface SharpenSettings {
     amount: number;
     radius: number;
     threshold: number;
+    /** From 0 (everything) to 1 (only strong edges). */
+    masking?: number;
 }
 
 export interface ClaritySettings {
@@ -466,6 +724,12 @@ export interface QuickFixAdjustments {
     clarity?: ClaritySettings;
     dehaze?: DehazeSettings;
     distortion?: LensDistortionSettings;
+    levels?: LevelsSettings;
+    colorGrading?: ColorGradingSettings;
+    blackWhite?: BlackWhiteSettings;
+    pointColors?: PointColor[];
+    texture?: TextureSettings;
+    defringe?: DefringeSettings;
     /** Repairs of single places, applied before everything else. */
     retouch?: Retouch[];
     /** Adjustments of parts of the photo, the lowest layer first. At most 16. */
@@ -505,7 +769,8 @@ export type MaskShape =
 export type MaskPart = MaskShape & { op?: "add" | "subtract" | "intersect"; invert?: boolean };
 
 export type LayerAdjustments = Pick<QuickFixAdjustments,
-    "exposure" | "color" | "curves" | "hsl" | "splitToning" | "dehaze" | "clarity" | "sharpen">;
+    "exposure" | "color" | "curves" | "hsl" | "splitToning" | "dehaze" | "clarity" | "sharpen" |
+    "levels" | "colorGrading" | "blackWhite" | "pointColors" | "texture">;
 
 export interface Layer {
     enabled?: boolean;

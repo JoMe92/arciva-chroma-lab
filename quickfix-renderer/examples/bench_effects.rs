@@ -72,6 +72,32 @@ const EFFECTS: &[(&str, &str)] = &[
         r#"{"grain":{"amount":0.5,"size":"medium","seed":7}}"#,
     ),
     (
+        "whites, levels",
+        r#"{"exposure":{"whites":0.4,"blacks":-0.3},"levels":{"master":{"black":0.05,"gamma":1.2}}}"#,
+    ),
+    (
+        "luminance curve",
+        r#"{"curves":{"intensity":1.0,"luminance":{"points":[{"x":0.0,"y":0.0},{"x":0.5,"y":0.6},{"x":1.0,"y":1.0}]}}}"#,
+    ),
+    (
+        "color grading",
+        r#"{"colorGrading":{"shadows":{"hue":220.0,"saturation":0.4},"midtones":{"hue":30.0,"saturation":0.2,"luminance":0.1}}}"#,
+    ),
+    (
+        "black and white",
+        r#"{"blackWhite":{"red":0.4,"blue":-0.5}}"#,
+    ),
+    (
+        "point color",
+        r#"{"pointColors":[{"hue":25.0,"saturation":0.5,"luminance":0.6,"hueShift":0.3,"uniformity":0.5}]}"#,
+    ),
+    ("texture", r#"{"texture":{"amount":0.5}}"#),
+    ("defringe", r#"{"defringe":{"purple":0.8,"green":0.5}}"#),
+    (
+        "sharpen edges",
+        r#"{"sharpen":{"amount":0.8,"radius":1.0,"threshold":0.0,"masking":0.5}}"#,
+    ),
+    (
         "layer, gradient",
         r#"{"layers":[{"adjustments":{"exposure":{"exposure":-0.7}},"mask":[{"type":"linear","from":[0.5,0.1],"to":[0.5,0.6]}]}]}"#,
     ),
