@@ -36,8 +36,8 @@ graph TD
 Use the `QuickFixClient` wrapper to manage the worker.
 
 ```typescript
-import { QuickFixClient } from 'quickfix-renderer/pkg/client';
-import workerUrl from 'quickfix-renderer/pkg/worker.js?url'; // Vite syntax
+import { QuickFixClient } from '@JoMe92/quickfix-renderer/client.js';
+import workerUrl from '@JoMe92/quickfix-renderer/worker.js?url'; // Vite syntax
 
 // 1. Create Client
 const client = new QuickFixClient(workerUrl);
@@ -122,7 +122,7 @@ sequenceDiagram
 
 - **Check Network Tab**: Verify `worker.js` and `quickfix_renderer_bg.wasm` are loading correctly.
 - **Console Logs**: The worker logs initialization status and errors.
-- **Parity Testing**: If the WASM output looks different from the Python backend, use the `parity_test` suite in the renderer repo to compare outputs pixel-by-pixel.
+- **Another result on the server**: Arciva renders exports with the same Rust code. If a preview and an export differ, compare the versions of the npm package and of the crate first.
 
 ## Layers, masks and repairs
 

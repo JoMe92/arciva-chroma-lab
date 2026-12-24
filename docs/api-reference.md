@@ -1,21 +1,23 @@
 # Quick Fix Renderer API Reference
 
-This document describes the TypeScript API for the `quickfix-renderer` package. This package provides a high-performance image processing pipeline using Rust and WebAssembly, running on the CPU. Experimental WebGPU and WebGL2 backends exist behind Cargo features and are not part of the npm package.
+This document describes the TypeScript API for the `@JoMe92/quickfix-renderer` package. This package provides a high-performance image processing pipeline using Rust and WebAssembly, running on the CPU. Experimental WebGPU and WebGL2 backends exist behind Cargo features and are not part of the npm package.
 
 ## Installation
 
 ```bash
-pnpm add quickfix-renderer
+pnpm add @JoMe92/quickfix-renderer
 # or
-npm install quickfix-renderer
+npm install @JoMe92/quickfix-renderer
 ```
+
+The package is in the GitHub registry. It needs `@JoMe92:registry=https://npm.pkg.github.com` and a token in your `.npmrc`.
 
 > **Note**: This package requires a bundler that supports WebAssembly (like Vite with `vite-plugin-wasm` or Webpack 5).
 
 ## Usage Overview
 
 ```typescript
-import init, { QuickFixRenderer, RendererOptions } from 'quickfix-renderer';
+import init, { QuickFixRenderer, RendererOptions } from '@JoMe92/quickfix-renderer';
 
 // 1. Initialize the WASM module
 await init();

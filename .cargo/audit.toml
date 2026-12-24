@@ -1,0 +1,6 @@
+[advisories]
+ignore = [
+    # `paste` is not maintained any more. It is only a dependency of `metal`, which
+    # `wgpu` uses on macOS. The npm package does not contain it.
+    "RUSTSEC-2024-0436",
+]

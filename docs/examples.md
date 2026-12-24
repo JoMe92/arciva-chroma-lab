@@ -1,13 +1,13 @@
 # Quick Fix Renderer Usage Examples
 
-This document provides practical examples of how to use the `quickfix-renderer` in various scenarios.
+This document provides practical examples of how to use `@JoMe92/quickfix-renderer` in various scenarios.
 
 ## 1. Basic Usage (Main Thread)
 
 This is the simplest way to use the renderer, suitable for small images or testing.
 
 ```typescript
-import init, { QuickFixRenderer, RendererOptions } from 'quickfix-renderer';
+import init, { QuickFixRenderer, RendererOptions } from '@JoMe92/quickfix-renderer';
 
 async function processImage(imageData: Uint8Array, width: number, height: number) {
     // 1. Initialize WASM
@@ -39,7 +39,7 @@ For best UI performance, run the renderer in a Web Worker.
 **worker.ts**
 
 ```typescript
-import init, { QuickFixRenderer, RendererOptions } from 'quickfix-renderer';
+import init, { QuickFixRenderer, RendererOptions } from '@JoMe92/quickfix-renderer';
 
 let renderer: QuickFixRenderer | null = null;
 

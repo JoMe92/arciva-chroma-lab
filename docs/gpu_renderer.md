@@ -70,7 +70,7 @@ This launches a Vite dev server where you can load an image, adjust sliders, and
 ### Integration
 
 ```typescript
-import init, { QuickFixRenderer } from 'quickfix-renderer';
+import init, { QuickFixRenderer } from '@JoMe92/quickfix-renderer';
 
 // Initialize WASM module
 await init();

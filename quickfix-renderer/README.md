@@ -13,13 +13,15 @@ A high-performance, Rust-based image processing library for the web, powered by 
 ## Installation
 
 ```bash
-npm install quickfix-renderer
+npm install @JoMe92/quickfix-renderer
 ```
+
+The package is in the GitHub registry. It needs `@JoMe92:registry=https://npm.pkg.github.com` and a token in your `.npmrc`.
 
 ## Quick Start
 
 ```typescript
-import init, { QuickFixRenderer, RendererOptions } from 'quickfix-renderer';
+import init, { QuickFixRenderer, RendererOptions } from '@JoMe92/quickfix-renderer';
 
 // Initialize WASM
 await init();
@@ -47,7 +49,7 @@ For detailed API documentation, including all available adjustment settings and 
 
 ## License
 
-Proprietary / Internal Use Only.
+MIT, see [LICENSE](../LICENSE).
 
 ## Build & Test
 
