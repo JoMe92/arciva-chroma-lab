@@ -116,6 +116,7 @@ interface QuickFixAdjustments {
   pointColors?: PointColor[];
   texture?: TextureSettings;
   defringe?: DefringeSettings;
+  negative?: NegativeSettings;
   // and others, see the types of the package
 }
 ```
@@ -158,9 +159,10 @@ interface ExposureSettings {
 | `pointColors` | Changes colors similar to a picked one. `uniformity` makes them more alike, which evens out skin. |
 | `texture` | Contrast of fine structures. Less than 0 smooths them and keeps edges. |
 | `defringe` | Removes `purple` and `green` fringes at strong edges. |
+| `negative` | Turns the scan of a negative into a photo, before all other tones and colors. For each channel, `base` is the film without a picture and `dense` its densest part, both from 0 to 1. |
 | `sharpen.masking` | Sharpens only edges, so noise in even areas stays as it is. |
 
-Layers can have all of them except `defringe`.
+Layers can have all of them except `defringe` and `negative`.
 
 #### `ColorSettings`
 
