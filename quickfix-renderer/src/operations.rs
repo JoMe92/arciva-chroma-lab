@@ -4,7 +4,8 @@ use crate::masks::{Drawings, Images, Mask, MaskPart};
 use crate::{
     ColorSettings, CropSettings, CurvesSettings, DehazeSettings, DenoiseSettings, ExposureSettings,
     GeometrySettings, GrainSettings, HslSettings, Layer, LensDistortionSettings, LevelRange,
-    LevelsSettings, QuickFixAdjustments, SharpenSettings, SplitToningSettings, VignetteSettings,
+    LevelsSettings, NegativeSettings, QuickFixAdjustments, SharpenSettings, SplitToningSettings,
+    VignetteSettings,
 };
 use image::{ImageBuffer, Rgba, RgbaImage};
 use rand::SeedableRng;
@@ -342,7 +343,7 @@ fn apply_colors(
     if let Some(defringe) = &adjustments.defringe {
         colors::apply_defringe(img, defringe, radii.fringe);
     }
-    // 4. - 6. Exposure, color, levels and curves
+    // 4. - 6. Negative, exposure, color, levels and curves
     if let Some(tone) = tone {
         tone.apply(img);
     }
@@ -985,6 +986,7 @@ struct ToneTables([[u8; 256]; 3]);
 impl ToneTables {
     fn new(adjustments: &QuickFixAdjustments) -> Option<Self> {
         let steps = [
+            adjustments.negative.as_ref().map(negative_tables),
             adjustments.exposure.as_ref().map(exposure_tables),
             adjustments.color.as_ref().map(color_balance_tables),
             adjustments.levels.as_ref().map(level_tables),
@@ -1073,6 +1075,24 @@ fn level_tables(settings: &LevelsSettings) -> ToneTables {
         std::array::from_fn(|i| {
             let v = level(channel, level(&settings.master, i as f32 / 255.0));
             clamp_u8(v * 255.0 + 0.5)
+        })
+    }))
+}
+
+/// The density of film grows evenly with each stop of light. So its share of the
+/// whole range is the tone, whatever the encoding of the scan is.
+fn negative_tables(settings: &NegativeSettings) -> ToneTables {
+    // Zero has no logarithm.
+    const DARKEST: f32 = 0.5 / 255.0;
+    let ranges = [&settings.red, &settings.green, &settings.blue];
+    ToneTables(ranges.map(|range| {
+        let base = clamp(range.base, 2.0 / 255.0, 1.0);
+        let dense = clamp(range.dense, DARKEST, base - 1.0 / 255.0);
+        let gamma = clamp(range.gamma, 0.1, 10.0);
+        std::array::from_fn(|i| {
+            let v = clamp(i as f32 / 255.0, dense, base);
+            let tone = (base / v).ln() / (base / dense).ln();
+            clamp_u8(tone.powf(1.0 / gamma) * 255.0 + 0.5)
         })
     }))
 }

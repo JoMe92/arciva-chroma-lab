@@ -192,6 +192,37 @@ pub struct LevelsSettings {
     pub blue: Option<LevelRange>,
 }
 
+/// What the scan of a negative shows for black and white, from 0 to 1.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NegativeRange {
+    /// The film without a picture, such as the space between two photos.
+    pub base: f32,
+    /// The densest part, which becomes white.
+    pub dense: f32,
+    /// More than 1 makes the middle brighter.
+    pub gamma: f32,
+}
+
+impl Default for NegativeRange {
+    fn default() -> Self {
+        Self {
+            base: 1.0,
+            dense: 0.0,
+            gamma: 1.0,
+        }
+    }
+}
+
+/// Each channel has its own range, which takes away the orange of color film.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NegativeSettings {
+    pub red: NegativeRange,
+    pub green: NegativeRange,
+    pub blue: NegativeRange,
+}
+
 /// One color wheel.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -379,6 +410,8 @@ pub struct QuickFixAdjustments {
     pub point_colors: Option<Vec<PointColor>>,
     pub texture: Option<TextureSettings>,
     pub defringe: Option<DefringeSettings>,
+    /// Turns the scan of a negative into a photo, before all other tones and colors.
+    pub negative: Option<NegativeSettings>,
 
     /// Repairs of single places, applied before everything else.
     pub retouch: Option<Vec<retouch::Retouch>>,
@@ -611,6 +644,23 @@ export interface LevelsSettings {
     blue?: LevelRange;
 }
 
+/** What the scan of a negative shows for black and white, from 0 to 1. */
+export interface NegativeRange {
+    /** The film without a picture, such as the space between two photos. */
+    base?: number;
+    /** The densest part, which becomes white. */
+    dense?: number;
+    /** More than 1 makes the middle brighter. */
+    gamma?: number;
+}
+
+/** Each channel has its own range, which takes away the orange of color film. */
+export interface NegativeSettings {
+    red?: NegativeRange;
+    green?: NegativeRange;
+    blue?: NegativeRange;
+}
+
 export interface GradingWheel {
     /** From 0 to 360. */
     hue?: number;
@@ -748,6 +798,8 @@ export interface QuickFixAdjustments {
     pointColors?: PointColor[];
     texture?: TextureSettings;
     defringe?: DefringeSettings;
+    /** Turns the scan of a negative into a photo, before all other tones and colors. */
+    negative?: NegativeSettings;
     /** Repairs of single places, applied before everything else. */
     retouch?: Retouch[];
     /** Adjustments of parts of the photo, the lowest layer first. At most 16. */

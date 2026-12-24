@@ -426,6 +426,38 @@ mod tests {
     }
 
     #[test]
+    fn negatives_become_photos() {
+        // Orange film: the ends differ for each channel.
+        let film = r#""red":{"base":0.8,"dense":0.4},"green":{"base":0.6,"dense":0.2},
+            "blue":{"base":0.4,"dense":0.1}"#;
+        let json = format!(r#"{{"negative":{{{film}}}}}"#);
+        let scan = [[204, 153, 102], [102, 51, 25], [255, 255, 255], [0, 0, 0]];
+        let result = after(&json, &scan);
+        assert_eq!(result[0], [0; 3]);
+        assert!(result[1].iter().all(|v| *v >= 253), "{:?}", result[1]);
+        assert_eq!((result[2], result[3]), ([0; 3], [255; 3]));
+        // Halfway between the densities, not between the values.
+        let middle = [0.32_f32, 0.12, 0.04].map(|v| (v.sqrt() * 255.0).round() as u8);
+        assert!(after(&json, &[middle])[0]
+            .iter()
+            .all(|v| v.abs_diff(128) <= 2));
+        assert!(after(&json, &grays()).iter().rev().is_sorted());
+
+        // The other adjustments work on the photo, so more exposure is brighter.
+        let json = format!(r#"{{"negative":{{{film}}},"exposure":{{"exposure":0.5}}}}"#);
+        assert!(after(&json, &[middle])[0].iter().all(|v| *v > 150));
+
+        // Settings that make no sense are no reason to crash.
+        for range in [
+            r#"{"base":0,"dense":1,"gamma":0}"#,
+            r#"{"base":-1,"dense":-1}"#,
+            r#"{"base":0.5,"dense":0.5}"#,
+        ] {
+            after(&format!(r#"{{"negative":{{"red":{range}}}}}"#), &grays());
+        }
+    }
+
+    #[test]
     fn luminance_curve_keeps_the_color() {
         let json = r#"{"curves":{"intensity":1,"luminance":{"points":
             [{"x":0,"y":0},{"x":0.5,"y":0.65},{"x":1,"y":1}]}}}"#;
