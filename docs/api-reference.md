@@ -7,15 +7,17 @@ This document describes the TypeScript API for the `quickfix-renderer` package. 
 ```bash
 pnpm add quickfix-renderer
 # or
-npm install quickfix-renderer
+npm install @JoMe92/quickfix-renderer
 ```
+
+The package is in the GitHub registry. It needs `@JoMe92:registry=https://npm.pkg.github.com` and a token in your `.npmrc`.
 
 > **Note**: This package requires a bundler that supports WebAssembly (like Vite with `vite-plugin-wasm` or Webpack 5).
 
 ## Usage Overview
 
 ```typescript
-import init, { QuickFixRenderer, RendererOptions } from 'quickfix-renderer';
+import init, { QuickFixRenderer, RendererOptions } from '@JoMe92/quickfix-renderer';
 
 // 1. Initialize the WASM module
 await init();
