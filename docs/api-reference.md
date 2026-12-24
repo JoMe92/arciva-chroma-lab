@@ -110,8 +110,17 @@ interface QuickFixAdjustments {
   color?: ColorSettings;
   grain?: GrainSettings;
   geometry?: GeometrySettings;
+  levels?: LevelsSettings;
+  colorGrading?: ColorGradingSettings;
+  blackWhite?: BlackWhiteSettings;
+  pointColors?: PointColor[];
+  texture?: TextureSettings;
+  defringe?: DefringeSettings;
+  // and others, see the types of the package
 }
 ```
+
+The GPU backends, which are experimental and not in the npm package, ignore the fields from `levels` on, as well as `whites`, `blacks`, `brightness`, the `luminance` curve and `masking`.
 
 #### `CropSettings`
 
@@ -132,8 +141,26 @@ interface ExposureSettings {
   highlight_saturation?: number; // -1.0 to 1.0
   shadows?: number;              // -1.0 to 1.0
   shadow_saturation?: number;    // -1.0 to 1.0
+  whites?: number;               // -1.0 to 1.0, the brightest tones
+  blacks?: number;               // -1.0 to 1.0, the darkest tones
+  brightness?: number;           // -1.0 to 1.0, the middle; black and white stay
 }
 ```
+
+#### Tones and colors
+
+| Field | What it does |
+| --- | --- |
+| `levels` | Spreads the tones from `black` to `white` over `outBlack` to `outWhite`, with a `gamma` for the middle. For all channels (`master`) and for each one. |
+| `curves.luminance` | A curve that changes the brightness and keeps the color. |
+| `colorGrading` | A color wheel each for `shadows`, `midtones`, `highlights` and everything (`global`), with `blending` and `balance`. The color does not change the brightness. |
+| `blackWhite` | Shades of gray. A value for each of the eight colors makes it darker or brighter. |
+| `pointColors` | Changes colors similar to a picked one. `uniformity` makes them more alike, which evens out skin. |
+| `texture` | Contrast of fine structures. Less than 0 smooths them and keeps edges. |
+| `defringe` | Removes `purple` and `green` fringes at strong edges. |
+| `sharpen.masking` | Sharpens only edges, so noise in even areas stays as it is. |
+
+Layers can have all of them except `defringe`.
 
 #### `ColorSettings`
 

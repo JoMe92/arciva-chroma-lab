@@ -1,9 +1,10 @@
+use crate::colors;
 use crate::geometry::SourceMap;
 use crate::masks::{Drawings, Images, Mask, MaskPart};
 use crate::{
-    ClaritySettings, ColorSettings, CropSettings, CurvesSettings, DehazeSettings, DenoiseSettings,
-    ExposureSettings, GeometrySettings, GrainSettings, HslSettings, Layer, LensDistortionSettings,
-    QuickFixAdjustments, SharpenSettings, SplitToningSettings, VignetteSettings,
+    ColorSettings, CropSettings, CurvesSettings, DehazeSettings, DenoiseSettings, ExposureSettings,
+    GeometrySettings, GrainSettings, HslSettings, Layer, LensDistortionSettings, LevelRange,
+    LevelsSettings, QuickFixAdjustments, SharpenSettings, SplitToningSettings, VignetteSettings,
 };
 use image::{ImageBuffer, Rgba, RgbaImage};
 use rand::SeedableRng;
@@ -13,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 // `f32::max` and `f32::min` are function calls in WASM. Comparisons are single instructions.
 #[inline(always)]
-fn fmax(a: f32, b: f32) -> f32 {
+pub(crate) fn fmax(a: f32, b: f32) -> f32 {
     if a > b {
         a
     } else {
@@ -22,7 +23,7 @@ fn fmax(a: f32, b: f32) -> f32 {
 }
 
 #[inline(always)]
-fn fmin(a: f32, b: f32) -> f32 {
+pub(crate) fn fmin(a: f32, b: f32) -> f32 {
     if a < b {
         a
     } else {
@@ -31,7 +32,7 @@ fn fmin(a: f32, b: f32) -> f32 {
 }
 
 #[inline(always)]
-fn clamp(v: f32, min_val: f32, max_val: f32) -> f32 {
+pub(crate) fn clamp(v: f32, min_val: f32, max_val: f32) -> f32 {
     fmin(fmax(v, min_val), max_val)
 }
 
@@ -335,11 +336,24 @@ fn apply_colors(
     adjustments: &QuickFixAdjustments,
     tone: Option<&ToneTables>,
     lut_buffer: Option<(&[f32], u32)>,
-    clarity_radius: u32,
+    radii: Radii,
 ) {
-    // 4. - 6. Exposure, color and curves
+    // 3.5 Fringes, as long as the colors are those of the lens
+    if let Some(defringe) = &adjustments.defringe {
+        colors::apply_defringe(img, defringe, radii.fringe);
+    }
+    // 4. - 6. Exposure, color, levels and curves
     if let Some(tone) = tone {
         tone.apply(img);
+    }
+    // 6.2 Curve for the brightness alone
+    if let Some((curves, curve)) = adjustments
+        .curves
+        .as_ref()
+        .and_then(|curves| Some((curves, curves.luminance.as_ref()?)))
+    {
+        let curve = generate_curve_lut(&curve.points);
+        colors::apply_luminance_curve(img, &curve, curves.intensity);
     }
     // 6.5 Saturation
     if let Some(color) = &adjustments.color {
@@ -348,6 +362,18 @@ fn apply_colors(
     // 7. HSL
     if let Some(hsl) = &adjustments.hsl {
         apply_hsl_in_place(img, hsl);
+    }
+    // 7.2 Single colors
+    if let Some(points) = &adjustments.point_colors {
+        colors::apply_point_colors(img, points);
+    }
+    // 7.3 Black and white. The steps below can tint it.
+    if let Some(black_white) = adjustments.black_white.as_ref().filter(|b| b.enabled) {
+        colors::apply_black_white(img, black_white);
+    }
+    // 7.4 Color wheels
+    if let Some(grading) = &adjustments.color_grading {
+        colors::apply_color_grading(img, grading);
     }
     // 7.5 Split Toning
     if let Some(st) = &adjustments.split_toning {
@@ -363,7 +389,16 @@ fn apply_colors(
         .as_ref()
         .filter(|c| c.amount.abs() >= 1e-4)
     {
-        apply_clarity_with_radius(img, clarity, clarity_radius);
+        apply_local_contrast::<false>(img, clarity.amount, radii.clarity);
+    }
+    // 7.8 Texture, the same for finer structures
+    if let Some(texture) = adjustments
+        .texture
+        .as_ref()
+        .filter(|t| t.amount.abs() >= 1e-4)
+    {
+        let amount = clamp(texture.amount, -1.0, 1.0);
+        apply_local_contrast::<true>(img, amount, radii.texture);
     }
     // 8. LUT
     if let (Some(lut_settings), Some((lut_data, lut_size))) = (&adjustments.lut, lut_buffer) {
@@ -389,13 +424,13 @@ impl ReadyLayer {
     }
 
     /// Changes `img` where `mask` is not 0.
-    fn apply(&self, img: &mut RgbaImage, mask: &[u8], clarity_radius: u32) {
+    fn apply(&self, img: &mut RgbaImage, mask: &[u8], radii: Radii) {
         if mask.iter().all(|value| *value == 0) {
             return;
         }
         let mut changed = img.clone();
         let tone = self.tone.as_ref();
-        apply_colors(&mut changed, &self.adjustments, tone, None, clarity_radius);
+        apply_colors(&mut changed, &self.adjustments, tone, None, radii);
         if let Some(sharpen) = &self.adjustments.sharpen {
             apply_sharpen_in_place(&mut changed, sharpen);
         }
@@ -422,13 +457,13 @@ fn finish_frame(
     masks: &[Arc<Vec<u8>>],
 ) -> (Vec<u8>, u32, u32, Vec<u32>) {
     let (w, h) = img.dimensions();
-    let radius = clarity_radius(w, h);
+    let radii = Radii::new(w, h);
     let tone = ToneTables::new(adjustments);
-    apply_colors(&mut img, adjustments, tone.as_ref(), lut_buffer, radius);
+    apply_colors(&mut img, adjustments, tone.as_ref(), lut_buffer, radii);
 
     // 8.2 Layers
     for (layer, mask) in layers.iter().zip(masks) {
-        ReadyLayer::new(layer).apply(&mut img, mask, radius);
+        ReadyLayer::new(layer).apply(&mut img, mask, radii);
     }
 
     // 8.5 Vignette
@@ -453,7 +488,30 @@ fn finish_frame(
 
 /// Reach of the Gaussian kernel used by `image::imageops::blur`.
 fn sharpen_reach(sharpen: &SharpenSettings) -> i32 {
-    (sharpen.radius.max(0.1) * 2.0).ceil() as i32 + 1
+    let edges = if sharpen.masking > 0.0 {
+        colors::EDGE_REACH
+    } else {
+        0
+    };
+    ((sharpen.radius.max(0.1) * 2.0).ceil() as i32 + 1).max(edges)
+}
+
+/// Pixels around a tile that the steps of [`apply_colors`] and the sharpening look at.
+fn reach(adjustments: &QuickFixAdjustments, radii: Radii) -> i32 {
+    let mut reach = 0;
+    if adjustments.defringe.is_some() {
+        reach += radii.fringe as i32;
+    }
+    if adjustments.clarity.is_some() {
+        reach += radii.clarity as i32;
+    }
+    if adjustments.texture.is_some() {
+        reach += radii.texture as i32;
+    }
+    if let Some(sharpen) = &adjustments.sharpen {
+        reach += sharpen_reach(sharpen);
+    }
+    reach
 }
 
 pub fn final_render_tiled(
@@ -512,24 +570,14 @@ pub fn final_render_with_images(
         .collect();
 
     // Only effects that look at neighbouring pixels need a border around each tile.
-    let clarity_radius = clarity_radius(final_w, final_h);
+    let radii = Radii::new(final_w, final_h);
     let mut padding: i32 = 0;
     if adjustments.denoise.is_some() {
         padding += 2;
     }
-    if adjustments.clarity.is_some() {
-        padding += clarity_radius as i32;
-    }
-    if let Some(sharpen) = &adjustments.sharpen {
-        padding += sharpen_reach(sharpen);
-    }
+    padding += reach(adjustments, radii);
     for (layer, _) in &layers {
-        if layer.adjustments.clarity.is_some() {
-            padding += clarity_radius as i32;
-        }
-        if let Some(sharpen) = &layer.adjustments.sharpen {
-            padding += sharpen_reach(sharpen);
-        }
+        padding += reach(&layer.adjustments, radii);
     }
     // Larger tiles if the borders would be most of the work.
     let tile_size = (padding as u32 * 2).clamp(512, 2048);
@@ -595,10 +643,10 @@ pub fn final_render_with_images(
             adjustments,
             tone.as_ref(),
             lut_buffer,
-            clarity_radius,
+            radii,
         );
         for ((layer, _), mask) in layers.iter().zip(&masks) {
-            layer.apply(&mut tile_buffer, mask, clarity_radius);
+            layer.apply(&mut tile_buffer, mask, radii);
         }
 
         // Vignette needs Global coords: (pad_x, pad_y) are the global coords of the top-left of this tile.
@@ -939,6 +987,7 @@ impl ToneTables {
         let steps = [
             adjustments.exposure.as_ref().map(exposure_tables),
             adjustments.color.as_ref().map(color_balance_tables),
+            adjustments.levels.as_ref().map(level_tables),
             adjustments.curves.as_ref().map(curve_tables),
         ];
         steps.into_iter().flatten().reduce(|first, second| {
@@ -962,6 +1011,9 @@ fn exposure_tables(settings: &ExposureSettings) -> ToneTables {
     let contrast = settings.contrast.unwrap_or(1.0);
     let highlights = settings.highlights.unwrap_or(0.0);
     let shadows = settings.shadows.unwrap_or(0.0);
+    let whites = clamp(settings.whites.unwrap_or(0.0), -1.0, 1.0);
+    let blacks = clamp(settings.blacks.unwrap_or(0.0), -1.0, 1.0);
+    let brightness = clamp(settings.brightness.unwrap_or(0.0), -1.0, 1.0);
     let exposure_factor = 2.0_f32.powf(settings.exposure.unwrap_or(0.0));
 
     let table = std::array::from_fn(|i| {
@@ -974,6 +1026,15 @@ fn exposure_tables(settings: &ExposureSettings) -> ToneTables {
         }
         if shadows != 0.0 {
             v += clamp((0.5 - v) * 2.0, 0.0, 1.0) * shadows * 0.5;
+        }
+        // Both reach only little beyond the middle, and never turn tones around.
+        if whites != 0.0 || blacks != 0.0 {
+            let bright = clamp(v, 0.0, 1.0);
+            let dark = 1.0 - bright;
+            v += 0.25 * (whites * bright.powi(3) + blacks * dark.powi(3));
+        }
+        if brightness != 0.0 {
+            v = clamp(v, 0.0, 1.0).powf(2.0_f32.powf(-brightness));
         }
         clamp_u8(v * 255.0)
     });
@@ -994,6 +1055,26 @@ fn color_balance_tables(settings: &ColorSettings) -> ToneTables {
         (1.0 - temp * 0.25) * tint_rb,
     ];
     ToneTables(factors.map(|factor| std::array::from_fn(|i| clamp_u8(i as f32 * factor))))
+}
+
+fn level_tables(settings: &LevelsSettings) -> ToneTables {
+    let level = |range: &Option<LevelRange>, v: f32| {
+        let Some(range) = range else {
+            return v;
+        };
+        let black = clamp(range.black, 0.0, 0.99);
+        let white = clamp(range.white, black + 0.01, 1.0);
+        let gamma = clamp(range.gamma, 0.1, 10.0);
+        let v = clamp((v - black) / (white - black), 0.0, 1.0).powf(1.0 / gamma);
+        range.out_black + v * (range.out_white - range.out_black)
+    };
+    let channels = [&settings.red, &settings.green, &settings.blue];
+    ToneTables(channels.map(|channel| {
+        std::array::from_fn(|i| {
+            let v = level(channel, level(&settings.master, i as f32 / 255.0));
+            clamp_u8(v * 255.0 + 0.5)
+        })
+    }))
 }
 
 const NOISE_TILE_SIZE: usize = 1024;
@@ -1280,7 +1361,7 @@ fn fraction(value: f32) -> f32 {
 }
 
 /// Number of pixels that [`map_blocks`] handles at once.
-const BLOCK: usize = 8;
+pub(crate) const BLOCK: usize = 8;
 
 /// Changes the colours of an image in blocks of neighbouring pixels.
 ///
@@ -1288,7 +1369,10 @@ const BLOCK: usize = 8;
 /// values from 0 to 1. Loops over these arrays without branches become SIMD code. At the
 /// end of a row the block is only partly used.
 #[inline(always)]
-fn map_blocks(img: &mut RgbaImage, mut map: impl FnMut(usize, usize, &mut [[f32; BLOCK]; 3])) {
+pub(crate) fn map_blocks(
+    img: &mut RgbaImage,
+    mut map: impl FnMut(usize, usize, &mut [[f32; BLOCK]; 3]),
+) {
     let stride = img.width() as usize * 4;
     if stride == 0 {
         return;
@@ -1328,7 +1412,7 @@ fn map_blocks(img: &mut RgbaImage, mut map: impl FnMut(usize, usize, &mut [[f32;
 }
 
 #[inline(always)]
-fn rgb_to_hsl(rgb: [f32; 3]) -> [f32; 3] {
+pub(crate) fn rgb_to_hsl(rgb: [f32; 3]) -> [f32; 3] {
     let r = rgb[0];
     let g = rgb[1];
     let b = rgb[2];
@@ -1357,7 +1441,7 @@ fn rgb_to_hsl(rgb: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline(always)]
-fn hsl_to_rgb(hsl: [f32; 3]) -> [f32; 3] {
+pub(crate) fn hsl_to_rgb(hsl: [f32; 3]) -> [f32; 3] {
     let h = hsl[0];
     let s = hsl[1];
     let l = hsl[2];
@@ -1877,11 +1961,12 @@ pub(crate) fn apply_sharpen_in_place(img: &mut RgbaImage, settings: &SharpenSett
 
     let stride = width * 4;
     let source = img.as_raw().clone();
+    let edges = (settings.masking > 0.0).then(|| colors::edge_shares(img, settings.masking));
     let mut vertical = vec![0.0f32; stride];
     let mut blurred = vec![0.0f32; stride];
     let mut result = vec![0u8; stride];
     let buffer: &mut [u8] = img;
-    for (out, (top, weights)) in buffer.chunks_exact_mut(stride).zip(&rows) {
+    for (y, (out, (top, weights))) in buffer.chunks_exact_mut(stride).zip(&rows).enumerate() {
         vertical.fill(0.0);
         for (i, weight) in weights.iter().enumerate() {
             let line = &source[(top + i) * stride..][..stride];
@@ -1917,6 +2002,22 @@ pub(crate) fn apply_sharpen_in_place(img: &mut RgbaImage, settings: &SharpenSett
             let changed = diff.abs() * 255.0 >= settings.threshold;
             *result = clamp_u8(if changed { sharpened } else { value });
         }
+        if let Some(edges) = &edges {
+            let shares = &edges[y * width..][..width];
+            let old = out.as_chunks::<4>().0;
+            for ((new, old), share) in result
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(old)
+                .zip(shares)
+            {
+                for (new, old) in new.iter_mut().zip(old) {
+                    let old = *old as f32;
+                    *new = clamp_u8(old + (*new as f32 - old) * share + 0.5);
+                }
+            }
+        }
         copy_colors(out, &result);
     }
 }
@@ -1942,14 +2043,31 @@ fn gaussian_windows(sigma: f32, length: usize) -> Vec<(usize, Vec<f32>)> {
         .collect()
 }
 
-/// Local contrast radius for a frame. It depends on the whole frame, never on a tile.
-fn clarity_radius(width: u32, height: u32) -> u32 {
-    (width.min(height) as f32 / 64.0).clamp(8.0, 100.0) as u32
+/// How far steps look around. It depends on the whole frame, never on a tile, so that
+/// a small preview looks like the export.
+#[derive(Clone, Copy)]
+struct Radii {
+    clarity: u32,
+    texture: u32,
+    fringe: u32,
+}
+
+impl Radii {
+    fn new(width: u32, height: u32) -> Self {
+        let short = width.min(height) as f32;
+        Self {
+            clarity: (short / 64.0).clamp(8.0, 100.0) as u32,
+            texture: (short / 400.0).clamp(1.0, 16.0) as u32,
+            fringe: (short / 700.0).clamp(1.0, 8.0) as u32,
+        }
+    }
 }
 
 /// Adds the difference to a box blur. The blur keeps running sums, so its cost does
 /// not depend on the radius.
-fn apply_clarity_with_radius(img: &mut RgbaImage, settings: &ClaritySettings, radius: u32) {
+///
+/// With `KEEP_EDGES`, large differences hardly change: they are edges and no structure.
+fn apply_local_contrast<const KEEP_EDGES: bool>(img: &mut RgbaImage, amount: f32, radius: u32) {
     let (width, height) = (img.width() as usize, img.height() as usize);
     let radius = radius as usize;
     if width == 0 || height == 0 || radius == 0 {
@@ -2014,7 +2132,12 @@ fn apply_clarity_with_radius(img: &mut RgbaImage, settings: &ClaritySettings, ra
         for ((result, value), sum) in result.iter_mut().zip(&*out).zip(&sums) {
             let value = *value as f32;
             let blurred = mean.of(*sum) as i32 as f32;
-            *result = clamp_u8(value + (value - blurred) * settings.amount);
+            let mut difference = value - blurred;
+            if KEEP_EDGES {
+                // Half of the effect remains at a difference of 25.
+                difference /= 1.0 + difference * difference * (1.0 / 625.0);
+            }
+            *result = clamp_u8(value + difference * amount);
         }
         copy_colors(out, &result);
         let entering = row(y + radius + 1);
@@ -2525,6 +2648,7 @@ mod tests {
             amount: 1.0,
             radius: 1.0,
             threshold: 0.0,
+            masking: 0.0,
         };
 
         // Sharpening should increase contrast at the edge.
@@ -2594,8 +2718,8 @@ mod tests {
         }
 
         let settings = ClaritySettings { amount: 0.5 };
-        let radius = clarity_radius(img.width(), img.height());
-        apply_clarity_with_radius(&mut img, &settings, radius);
+        let radius = Radii::new(img.width(), img.height()).clarity;
+        apply_local_contrast::<false>(&mut img, settings.amount, radius);
 
         // Center pixel (10,10) is 150. Surround is 100.
         // Blur will average them (e.g. 125).
@@ -2692,6 +2816,7 @@ mod tests {
                 amount: 0.5,
                 radius: 1.5,
                 threshold: 0.0,
+                masking: 0.0,
             }),
             ..Default::default()
         };
@@ -2936,6 +3061,7 @@ mod tests {
                 amount: 1.0,
                 radius,
                 threshold: 0.0,
+                masking: 0.0,
             };
             apply_sharpen_in_place(&mut sharpened, &settings);
             for ((new, old), blur) in sharpened.iter().zip(source.iter()).zip(blurred.iter()) {
