@@ -69,6 +69,18 @@ Processes a single image frame with the given adjustments.
   - `options` (optional): Per-frame processing options.
 - **Returns**: A promise resolving to a `FrameResult`.
 
+#### `set_source(id: string, data: Uint8Array, width: number, height: number): void`
+
+Keeps a photo in the renderer. `process_frame` with an empty `data` and this `id` as the `sourceId` renders it, and does not have to copy the photo and calculate its checksum for every frame. Only the CPU backend has this; others throw an error.
+
+```typescript
+renderer.set_source('photo', imageData, width, height);
+const options = new ProcessOptions(undefined, 'photo');
+const frame = await renderer.process_frame(new Uint8Array(0), width, height, adjustments, options);
+```
+
+A photo stays until `remove_source(id)` or `free()`, or until another one takes its `id`.
+
 #### `render_to_canvas(data: Uint8Array, width: number, height: number, adjustments: QuickFixAdjustments, canvas: HTMLCanvasElement): Promise<void>`
 
 Helper method to render directly to an HTML Canvas element.
@@ -207,6 +219,7 @@ class FrameResult {
   readonly data: Uint8Array; // The processed RGBA pixel data
   readonly width: number;    // Output width
   readonly height: number;   // Output height
+  takeData(): Uint8Array;    // Like `data`, without a copy in WASM. `data` is empty afterwards
   free(): void;              // Explicitly release WASM memory (optional but recommended for long-running apps)
 }
 ```
@@ -215,4 +228,5 @@ class FrameResult {
 
 1. **Reuse the Renderer**: Initialize `QuickFixRenderer` once and reuse it. Re-initializing creates new GPU contexts and compiles shaders, which is expensive.
 2. **Web Workers**: It is highly recommended to run this renderer in a Web Worker to avoid blocking the main UI thread, especially when processing large images or using the CPU fallback.
-3. **Memory Management**: While the JS garbage collector handles most things, calling `.free()` on `FrameResult` objects when you are done with them can help reduce WASM memory pressure in tight loops.
+3. **Keep the photo**: While a user moves a slider, use `set_source` and `takeData`. The renderer also keeps the image before the step that changed last, so that the next frame only repeats the steps from there on.
+4. **Memory Management**: While the JS garbage collector handles most things, calling `.free()` on `FrameResult` objects when you are done with them can help reduce WASM memory pressure in tight loops.
