@@ -19,6 +19,11 @@ let sourceImage: Uint8Array | null = null;
 let sourceWidth = 0;
 let sourceHeight = 0;
 
+// The renderer keeps the source image too. Handing it over for every frame would copy it
+// and calculate its checksum again.
+const SOURCE = 'image';
+let sourceKept = false;
+
 /**
  * Initializes the WASM module if not already initialized.
  */
@@ -48,6 +53,7 @@ ctx.onmessage = async (e: MessageEvent<WorkerMessage>) => {
                 );
 
                 renderer = await QuickFixRenderer.init(options);
+                sourceKept = false;
                 const response: WorkerResponse = {
                     type: 'INIT_RESULT',
                     payload: { success: true, backend: renderer.backend }
@@ -69,6 +75,8 @@ ctx.onmessage = async (e: MessageEvent<WorkerMessage>) => {
                 }
                 sourceWidth = w;
                 sourceHeight = h;
+                sourceKept = false;
+                renderer?.remove_source(SOURCE);
                 break;
 
             case 'UPLOAD_LUT':
@@ -158,6 +166,7 @@ ctx.onmessage = async (e: MessageEvent<WorkerMessage>) => {
 
                 // Determine which image data to use
                 let data: Uint8Array;
+                let source = sourceId;
                 if (imageData) {
                     // Use provided image data (stateless mode)
                     if (imageData instanceof ImageBitmap) {
@@ -173,12 +182,22 @@ ctx.onmessage = async (e: MessageEvent<WorkerMessage>) => {
                 } else if (sourceImage) {
                     // Use stored image data (stateful mode)
                     data = sourceImage;
+                    const sameSize = width === sourceWidth && height === sourceHeight;
+                    // Other backends keep the image as a texture of their own.
+                    if (renderer.backend === 'cpu' && (sameSize || (!width && !height))) {
+                        if (!sourceKept) {
+                            renderer.set_source(SOURCE, sourceImage, sourceWidth, sourceHeight);
+                            sourceKept = true;
+                        }
+                        data = new Uint8Array(0);
+                        source = SOURCE;
+                    }
                 } else {
                     throw new Error("No image data provided and no source image set");
                 }
 
                 // Create ProcessOptions using constructor
-                const procOpts = new ProcessOptions(undefined, sourceId);
+                const procOpts = new ProcessOptions(undefined, source);
 
                 const result = await renderer.process_frame(data, width, height, adjustments, procOpts);
                 const endTime = performance.now();
@@ -189,7 +208,7 @@ ctx.onmessage = async (e: MessageEvent<WorkerMessage>) => {
                     return;
                 }
 
-                const resultData = result.data; // Uint8Array
+                const resultData = result.takeData();
                 const resultBuffer = resultData.buffer as ArrayBuffer; // Ensure ArrayBuffer
 
                 const frameResponse: WorkerResponse = {

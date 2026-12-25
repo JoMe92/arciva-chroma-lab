@@ -563,6 +563,12 @@ export class QuickFixRenderer {
   render_to_canvas(data: Uint8Array, width: number, height: number, adjustments: QuickFixAdjustments, canvas: HTMLCanvasElement): Promise<void>;
   final_render(data: Uint8Array, width: number, height: number, adjustments: QuickFixAdjustments): Promise<FrameResult>;
   set_lut(lut: LutResult, id?: string): Promise<void>;
+  /**
+   * Keeps an RGBA photo that `process_frame` renders if it gets this name as the
+   * `sourceId` and no data. Only the CPU backend does this.
+   */
+  set_source(id: string, data: Uint8Array, width: number, height: number): void;
+  remove_source(id: string): void;
   /** Keeps an RGBA image that masks and patches can refer to by its name. */
   set_image(name: string, data: Uint8Array, width: number, height: number): void;
   remove_image(name: string): void;
@@ -900,6 +906,11 @@ impl FrameResult {
     pub fn data(&self) -> Vec<u8> {
         self.data.clone()
     }
+    /// The same as `data` without a copy in between. `data` is empty afterwards.
+    #[wasm_bindgen(js_name = takeData)]
+    pub fn take_data(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.data)
+    }
     #[wasm_bindgen(getter)]
     pub fn histogram(&self) -> Vec<u32> {
         self.histogram.clone()
@@ -923,6 +934,9 @@ impl MaskResult {
 }
 
 fn rgba_image(data: &[u8], width: u32, height: u32) -> Result<image::RgbaImage, String> {
+    if width == 0 || height == 0 {
+        return Err("Invalid buffer size".to_string());
+    }
     image::RgbaImage::from_raw(width, height, data.to_vec())
         .ok_or_else(|| "Invalid buffer size".to_string())
 }
@@ -973,6 +987,7 @@ struct CpuRenderer {
     luts: std::collections::HashMap<String, (Vec<f32>, u32)>,
     active_lut: Option<String>,
     pipeline: operations::PreviewPipeline,
+    sources: std::collections::HashMap<String, operations::Source>,
 }
 
 #[async_trait::async_trait(?Send)]
@@ -999,13 +1014,20 @@ impl Renderer for CpuRenderer {
         Some(&mut self.pipeline)
     }
 
+    fn set_source(&mut self, id: &str, source: Option<operations::Source>) {
+        match source {
+            Some(source) => self.sources.insert(id.to_string(), source),
+            None => self.sources.remove(id),
+        };
+    }
+
     async fn render(
         &mut self,
         data: &[u8],
         width: u32,
         height: u32,
         settings: &QuickFixAdjustments,
-        _source_id: Option<&str>,
+        source_id: Option<&str>,
     ) -> Result<RenderedFrame, RendererError> {
         // Pass LUT data if available
         // First check settings for ID
@@ -1019,10 +1041,16 @@ impl Renderer for CpuRenderer {
             .and_then(|id| self.luts.get(id))
             .map(|(d, s)| (d.as_slice(), *s));
 
-        let (data, width, height, histogram) = self
-            .pipeline
-            .process(data, width, height, settings, lut_ref)
-            .map_err(RendererError::RenderFailed)?;
+        let frame = if data.is_empty() {
+            let source = source_id.and_then(|id| self.sources.get(id));
+            let source = source
+                .ok_or_else(|| RendererError::RenderFailed("There is no such source".into()))?;
+            self.pipeline.process_source(source, settings, lut_ref)
+        } else {
+            self.pipeline
+                .process(data, width, height, settings, lut_ref)
+        };
+        let (data, width, height, histogram) = frame.map_err(RendererError::RenderFailed)?;
         Ok(RenderedFrame {
             data,
             width,
@@ -1168,6 +1196,7 @@ impl QuickFixRenderer {
                     luts: std::collections::HashMap::new(),
                     active_lut: None,
                     pipeline: Default::default(),
+                    sources: Default::default(),
                 }),
                 backend_name: "cpu".to_string(),
                 lut_cache: None,
@@ -1222,6 +1251,7 @@ impl QuickFixRenderer {
         // lut is expected to be { data: Float32Array, size: number }
         // We can deserialize it into LutResult struct
         let lut: LutResult = serde_wasm_bindgen::from_value(lut)?;
+        lut_parser::check_lut(&lut.data, lut.size)?;
         self.renderer
             .set_lut(id.as_deref(), &lut.data, lut.size)
             .await
@@ -1230,6 +1260,27 @@ impl QuickFixRenderer {
         // Cache for CPU final export
         self.lut_cache = Some((lut.data, lut.size));
         Ok(())
+    }
+
+    /// Keeps an RGBA photo that `process_frame` renders if it gets this name as the
+    /// `sourceId` and no data. Only the CPU backend does this.
+    #[wasm_bindgen(skip_typescript)]
+    pub fn set_source(
+        &mut self,
+        id: &str,
+        data: Vec<u8>,
+        width: u32,
+        height: u32,
+    ) -> Result<(), JsValue> {
+        self.pipeline()?;
+        let source = operations::Source::new(data, width, height)?;
+        self.renderer.set_source(id, Some(source));
+        Ok(())
+    }
+
+    #[wasm_bindgen(skip_typescript)]
+    pub fn remove_source(&mut self, id: &str) {
+        self.renderer.set_source(id, None);
     }
 
     #[wasm_bindgen(skip_typescript)]
@@ -1561,6 +1612,7 @@ mod tests {
             luts: std::collections::HashMap::new(),
             active_lut: None,
             pipeline: Default::default(),
+            sources: Default::default(),
         };
 
         // LUT A: Red tint (R=1.0, G=0.0, B=0.0)
