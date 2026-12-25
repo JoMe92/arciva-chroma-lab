@@ -1,21 +1,23 @@
 # Quick Fix Renderer API Reference
 
-This document describes the TypeScript API for the `quickfix-renderer` package. This package provides a high-performance image processing pipeline using Rust and WebAssembly, capable of running on WebGPU, WebGL2, or CPU.
+This document describes the TypeScript API for the `@JoMe92/quickfix-renderer` package. This package provides a high-performance image processing pipeline using Rust and WebAssembly, running on the CPU. Experimental WebGPU and WebGL2 backends exist behind Cargo features and are not part of the npm package.
 
 ## Installation
 
 ```bash
-pnpm add quickfix-renderer
+pnpm add @JoMe92/quickfix-renderer
 # or
-npm install quickfix-renderer
+npm install @JoMe92/quickfix-renderer
 ```
+
+The package is in the GitHub registry. It needs `@JoMe92:registry=https://npm.pkg.github.com` and a token in your `.npmrc`.
 
 > **Note**: This package requires a bundler that supports WebAssembly (like Vite with `vite-plugin-wasm` or Webpack 5).
 
 ## Usage Overview
 
 ```typescript
-import init, { QuickFixRenderer, RendererOptions } from 'quickfix-renderer';
+import init, { QuickFixRenderer, RendererOptions } from '@JoMe92/quickfix-renderer';
 
 // 1. Initialize the WASM module
 await init();
@@ -94,8 +96,8 @@ class RendererOptions {
 }
 ```
 
-- **preferredBackend**: Hints which backend to try first. If the preferred backend is not available, it will fall back to others unless forced (implementation detail: currently falls back gracefully).
-  - Example: `new RendererOptions("webgpu")`
+- **preferredBackend**: Hints which backend to try first. Leave it empty to use the best backend in the build. `init` fails if the named backend is not part of the build or cannot start.
+  - Example: `new RendererOptions("cpu")`
 
 ---
 
@@ -110,8 +112,18 @@ interface QuickFixAdjustments {
   color?: ColorSettings;
   grain?: GrainSettings;
   geometry?: GeometrySettings;
+  levels?: LevelsSettings;
+  colorGrading?: ColorGradingSettings;
+  blackWhite?: BlackWhiteSettings;
+  pointColors?: PointColor[];
+  texture?: TextureSettings;
+  defringe?: DefringeSettings;
+  negative?: NegativeSettings;
+  // and others, see the types of the package
 }
 ```
+
+The GPU backends, which are experimental and not in the npm package, ignore the fields from `levels` on, as well as `whites`, `blacks`, `brightness`, the `luminance` curve and `masking`.
 
 #### `CropSettings`
 
@@ -132,8 +144,27 @@ interface ExposureSettings {
   highlight_saturation?: number; // -1.0 to 1.0
   shadows?: number;              // -1.0 to 1.0
   shadow_saturation?: number;    // -1.0 to 1.0
+  whites?: number;               // -1.0 to 1.0, the brightest tones
+  blacks?: number;               // -1.0 to 1.0, the darkest tones
+  brightness?: number;           // -1.0 to 1.0, the middle; black and white stay
 }
 ```
+
+#### Tones and colors
+
+| Field | What it does |
+| --- | --- |
+| `levels` | Spreads the tones from `black` to `white` over `outBlack` to `outWhite`, with a `gamma` for the middle. For all channels (`master`) and for each one. |
+| `curves.luminance` | A curve that changes the brightness and keeps the color. |
+| `colorGrading` | A color wheel each for `shadows`, `midtones`, `highlights` and everything (`global`), with `blending` and `balance`. The color does not change the brightness. |
+| `blackWhite` | Shades of gray. A value for each of the eight colors makes it darker or brighter. |
+| `pointColors` | Changes colors similar to a picked one. `uniformity` makes them more alike, which evens out skin. |
+| `texture` | Contrast of fine structures. Less than 0 smooths them and keeps edges. |
+| `defringe` | Removes `purple` and `green` fringes at strong edges. |
+| `negative` | Turns the scan of a negative into a photo, before all other tones and colors. For each channel, `base` is the film without a picture and `dense` its densest part, both from 0 to 1. |
+| `sharpen.masking` | Sharpens only edges, so noise in even areas stays as it is. |
+
+Layers can have all of them except `defringe` and `negative`.
 
 #### `ColorSettings`
 
@@ -141,6 +172,8 @@ interface ExposureSettings {
 interface ColorSettings {
   temperature?: number; // -1.0 (Cool) to 1.0 (Warm)
   tint?: number;        // -1.0 (Green) to 1.0 (Magenta)
+  saturation?: number;  // -1.0 (gray) to 1.0 (twice as colorful)
+  vibrance?: number;    // -1.0 to 1.0, changes pale colors more than strong ones
 }
 ```
 

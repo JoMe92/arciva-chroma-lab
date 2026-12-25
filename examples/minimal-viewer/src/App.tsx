@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { QuickFixClient } from '../../../quickfix-renderer/pkg/client.js';
-import { RendererOptions } from 'quickfix-renderer';
 import { Histogram } from './Histogram';
 import { CurveEditor } from './CurveEditor';
 import type { CurvesSettings } from './CurveEditor';
@@ -271,23 +270,7 @@ function App() {
       console.log("App: initBackend called with", backend);
       setCurrentBackend('initializing...');
       try {
-        // We need to construct RendererOptions. 
-        // Since we can't easily construct WASM struct here without init, 
-        // and the client.init takes RendererOptions.
-        // Wait, RendererOptions is exported from 'quickfix-renderer'.
-        // But we need to have called `init()` (WASM init) in the main thread to use it?
-        // NO. The worker does the WASM init.
-        // The main thread just passes data.
-        // My previous `worker.ts` implementation assumed `rendererOptions` payload.
-        // And I used `@ts-ignore` to construct it in the worker.
-        // So here I should pass a plain object that LOOKS like RendererOptions?
-        // Or I should change `client.init` to take a plain object.
-
-        // Let's assume for now I pass a plain object and cast it.
-        // The worker will read `.backend` from it.
-        const options = { backend } as any as RendererOptions;
-
-        await clientRef.current!.init(options);
+        await clientRef.current!.init({ preferredBackend: backend });
         // We don't get the backend back in init() promise currently (it returns void).
         // I should update client.init to return the result payload.
         // For now, let's assume success.

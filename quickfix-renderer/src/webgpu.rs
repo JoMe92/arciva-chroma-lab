@@ -12,7 +12,7 @@ use wgpu::util::DeviceExt;
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 struct SettingsUniform {
     homography_matrix: [[f32; 4]; 3], // 48 bytes (3 vec3s aligned to vec4)
-    geo_padding: f32,                 // 4 bytes
+    saturation: f32,                  // 4 bytes
     flip_vertical: f32,
     flip_horizontal: f32,
     crop_rotation: f32,
@@ -36,8 +36,7 @@ struct SettingsUniform {
     st_highlight_hue: f32,
     st_highlight_sat: f32,
     st_balance: f32,
-    /// Padding to match WGSL alignment (144 bytes used + 1 padding + 2 distortion + 1 align = 160)
-    _padding: f32,
+    vibrance: f32,
     distortion_k1: f32,
     distortion_k2: f32,
     hsl_enabled: f32,
@@ -404,7 +403,7 @@ impl Renderer for WebGpuRenderer {
         height: u32,
         settings: &QuickFixAdjustments,
         _source_id: Option<&str>,
-    ) -> Result<(Vec<u8>, Vec<u32>), RendererError> {
+    ) -> Result<crate::renderer::RenderedFrame, RendererError> {
         self.ensure_initialized().await?;
         let device = self.device.as_ref().unwrap();
         let queue = self.queue.as_ref().unwrap();
@@ -514,7 +513,12 @@ impl Renderer for WebGpuRenderer {
 
         let uniforms = SettingsUniform {
             homography_matrix: mat,
-            geo_padding: 0.0,
+            saturation: settings
+                .color
+                .as_ref()
+                .and_then(|c| c.saturation)
+                .unwrap_or(0.0)
+                .clamp(-1.0, 1.0),
             flip_vertical: if settings
                 .geometry
                 .as_ref()
@@ -592,7 +596,6 @@ impl Renderer for WebGpuRenderer {
                 .unwrap_or(0.0),
             denoise_color: settings.denoise.as_ref().map(|d| d.color).unwrap_or(0.0),
             curves_intensity: settings.curves.as_ref().map(|c| c.intensity).unwrap_or(1.0),
-            // _padding: 0.0, // Removed duplicate
             st_shadow_hue: settings
                 .split_toning
                 .as_ref()
@@ -618,7 +621,12 @@ impl Renderer for WebGpuRenderer {
                 .as_ref()
                 .map(|s| s.balance)
                 .unwrap_or(0.0),
-            _padding: 0.0,
+            vibrance: settings
+                .color
+                .as_ref()
+                .and_then(|c| c.vibrance)
+                .unwrap_or(0.0)
+                .clamp(-1.0, 1.0),
             distortion_k1: settings.distortion.as_ref().map(|d| d.k1).unwrap_or(0.0),
             distortion_k2: settings.distortion.as_ref().map(|d| d.k2).unwrap_or(0.0),
             hsl_enabled: if settings.hsl.is_some() { 1.0 } else { 0.0 },
@@ -842,7 +850,11 @@ impl Renderer for WebGpuRenderer {
 
         // Readback Buffer
         let u32_size = std::mem::size_of::<u32>() as u32;
-        let output_buffer_size = (u32_size * width * height) as wgpu::BufferAddress;
+        // WebGPU requires aligned rows in buffer copies.
+        let row_bytes = u32_size * width;
+        let padded_row_bytes = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let output_buffer_size =
+            padded_row_bytes as wgpu::BufferAddress * height as wgpu::BufferAddress;
         let output_buffer_desc = wgpu::BufferDescriptor {
             size: output_buffer_size,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
@@ -862,7 +874,7 @@ impl Renderer for WebGpuRenderer {
                 buffer: &output_buffer,
                 layout: wgpu::ImageDataLayout {
                     offset: 0,
-                    bytes_per_row: Some(u32_size * width),
+                    bytes_per_row: Some(padded_row_bytes),
                     rows_per_image: Some(height),
                 },
             },
@@ -886,11 +898,23 @@ impl Renderer for WebGpuRenderer {
             .unwrap()
             .map_err(|e| RendererError::RenderFailed(e.to_string()))?;
 
-        let data = buffer_slice.get_mapped_range().to_vec();
+        let data = {
+            let mapped = buffer_slice.get_mapped_range();
+            mapped
+                .chunks_exact(padded_row_bytes as usize)
+                .flat_map(|row| &row[..row_bytes as usize])
+                .copied()
+                .collect::<Vec<u8>>()
+        };
         output_buffer.unmap();
 
         let histogram = crate::operations::compute_histogram(&data);
-        Ok((data, histogram))
+        Ok(crate::renderer::RenderedFrame {
+            data,
+            width,
+            height,
+            histogram,
+        })
     }
 
     async fn render_to_canvas(
@@ -1037,7 +1061,12 @@ impl Renderer for WebGpuRenderer {
 
         let uniforms = SettingsUniform {
             homography_matrix: mat,
-            geo_padding: 0.0,
+            saturation: settings
+                .color
+                .as_ref()
+                .and_then(|c| c.saturation)
+                .unwrap_or(0.0)
+                .clamp(-1.0, 1.0),
             flip_vertical: if settings
                 .geometry
                 .as_ref()
@@ -1111,7 +1140,6 @@ impl Renderer for WebGpuRenderer {
                 .unwrap_or(0.0),
             denoise_color: settings.denoise.as_ref().map(|d| d.color).unwrap_or(0.0),
             curves_intensity: settings.curves.as_ref().map(|c| c.intensity).unwrap_or(1.0),
-            // _padding: 0.0, // Removed duplicate
             st_shadow_hue: settings
                 .split_toning
                 .as_ref()
@@ -1137,7 +1165,12 @@ impl Renderer for WebGpuRenderer {
                 .as_ref()
                 .map(|s| s.balance)
                 .unwrap_or(0.0),
-            _padding: 0.0,
+            vibrance: settings
+                .color
+                .as_ref()
+                .and_then(|c| c.vibrance)
+                .unwrap_or(0.0)
+                .clamp(-1.0, 1.0),
             distortion_k1: settings.distortion.as_ref().map(|d| d.k1).unwrap_or(0.0),
             distortion_k2: settings.distortion.as_ref().map(|d| d.k2).unwrap_or(0.0),
             hsl_enabled: if settings.hsl.is_some() { 1.0 } else { 0.0 },

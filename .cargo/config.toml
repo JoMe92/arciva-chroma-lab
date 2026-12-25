@@ -1,0 +1,6 @@
+# All current browsers support SIMD (Safari since 16.4). It roughly halves the render time.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]
+
+[target.wasm32-wasip1]
+rustflags = ["-C", "target-feature=+simd128"]

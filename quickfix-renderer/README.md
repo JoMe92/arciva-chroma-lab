@@ -4,7 +4,8 @@ A high-performance, Rust-based image processing library for the web, powered by 
 
 ## Features
 
-- **Multi-Backend**: Automatically selects the best available backend: **WebGPU**, **WebGL2**, or **CPU**.
+- **One result everywhere**: The CPU backend runs the same code in the browser and in native builds, so previews match exports.
+- **Experimental GPU backends**: WebGPU and WebGL2 are available behind Cargo features. The npm package does not contain them.
 - **Type-Safe**: Full TypeScript support with typed configuration objects.
 - **Efficient**: Designed for use in Web Workers with minimal overhead.
 - **Non-Destructive**: Applies a pipeline of adjustments (Crop, Exposure, Color, Grain, Geometry) to raw pixel data.
@@ -12,19 +13,21 @@ A high-performance, Rust-based image processing library for the web, powered by 
 ## Installation
 
 ```bash
-npm install quickfix-renderer
+npm install @JoMe92/quickfix-renderer
 ```
+
+The package is in the GitHub registry. It needs `@JoMe92:registry=https://npm.pkg.github.com` and a token in your `.npmrc`.
 
 ## Quick Start
 
 ```typescript
-import init, { QuickFixRenderer, RendererOptions } from 'quickfix-renderer';
+import init, { QuickFixRenderer, RendererOptions } from '@JoMe92/quickfix-renderer';
 
 // Initialize WASM
 await init();
 
 // Create Renderer
-const renderer = await QuickFixRenderer.init(new RendererOptions("webgpu"));
+const renderer = await QuickFixRenderer.init(new RendererOptions("cpu"));
 
 // Process Image
 const result = await renderer.process_frame(
@@ -46,7 +49,7 @@ For detailed API documentation, including all available adjustment settings and 
 
 ## License
 
-Proprietary / Internal Use Only.
+MIT, see [LICENSE](../LICENSE).
 
 ## Build & Test
 
@@ -85,15 +88,17 @@ The renderer supports multiple backends, controlled by Cargo features and runtim
 
 | Feature | Description | Default |
 |---------|-------------|---------|
-| `webgpu` | Enables WebGPU backend (requires browser support) | No |
-| `webgl2` | Enables WebGL2 backend | No |
-| `cpu` | Enables CPU fallback backend | Yes |
+| `webgpu` | Experimental WebGPU backend (requires browser support) | No |
+| `webgl2` | Experimental WebGL2 backend | No |
+| `cpu` | CPU backend | Yes |
 
 **Fallback Order:**
 
 1. **WebGPU** (if enabled & supported)
 2. **WebGL2** (if enabled & supported)
-3. **CPU** (always available if enabled)
+3. **CPU** (always available)
+
+Asking for a backend that is not part of the build fails with an error.
 
 To build with specific features:
 

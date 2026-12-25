@@ -1,7 +1,7 @@
 # Rust/WASM Quick Fix Renderer
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![CI](https://github.com/JoMe92/chroma-lab/actions/workflows/quality-checks.yml/badge.svg)](https://github.com/JoMe92/chroma-lab/actions/workflows/quality-checks.yml)
+[![CI](https://github.com/JoMe92/arciva-chroma-lab/actions/workflows/quality-checks.yml/badge.svg)](https://github.com/JoMe92/arciva-chroma-lab/actions/workflows/quality-checks.yml)
 
 A standalone Rust/WASM renderer for image adjustments (Geometry, Crop, Rotate, Exposure, Color, Grain).
 
@@ -14,8 +14,8 @@ A standalone Rust/WASM renderer for image adjustments (Geometry, Crop, Rotate, E
 1. **Clone the repository:**
 
     ```bash
-    git clone https://github.com/JoMe92/chroma-lab.git
-    cd chroma-lab
+    git clone https://github.com/JoMe92/arciva-chroma-lab.git
+    cd arciva-chroma-lab
     ```
 
 2. **Install dependencies:**
@@ -38,6 +38,18 @@ A standalone Rust/WASM renderer for image adjustments (Geometry, Crop, Rotate, E
 - `pixi run test`: Run Rust tests.
 - `pixi run lint`: Run `cargo fmt` and `cargo clippy`.
 - `pixi run build`: Build the WASM package and bundle it.
+
+### Benchmark
+
+`bench_effects` times every effect on a 1440x960 photo and prints a checksum of the result, so a faster version can be compared with the current one:
+
+```bash
+cargo run --release --example bench_effects
+cargo build --release --example bench_effects --target wasm32-wasip1
+node scripts/run-wasi.mjs target/wasm32-wasip1/release/examples/bench_effects.wasm
+```
+
+The WASM build uses SIMD, which all current browsers support (Safari since 16.4).
 
 ## Architecture
 
@@ -68,8 +80,10 @@ The documentation will be generated in `docs/ts`.
 ## Feature Flags
 
 - `cpu` (default): Deterministic CPU-based rendering.
-- `webgl2`: WebGL2 backend (future).
-- `webgpu`: WebGPU backend (future).
+- `webgl2`: experimental WebGL2 backend.
+- `webgpu`: experimental WebGPU backend.
+
+The npm package contains the CPU backend only.
 
 ## License
 

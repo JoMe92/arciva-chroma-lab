@@ -1,5 +1,5 @@
-import { WorkerMessage, WorkerResponse } from './protocol';
-import { RendererOptions, QuickFixAdjustments } from '../pkg/quickfix_renderer';
+import { InitOptions, MaskImage, WorkerMessage, WorkerResponse } from './protocol';
+import { Position, QuickFixAdjustments, Stroke } from '../pkg/quickfix_renderer';
 
 /**
  * Client-side wrapper for the Quick Fix Web Worker.
@@ -52,6 +52,10 @@ export class QuickFixClient {
                     this.pendingRequests.delete(fReqId);
                 }
                 break;
+            case 'RESULT':
+                this.pendingRequests.get(msg.payload.requestId)?.resolve(msg.payload.value);
+                this.pendingRequests.delete(msg.payload.requestId);
+                break;
             case 'ERROR':
                 const { requestId: errReqId, error } = msg.payload;
                 if (errReqId && this.pendingRequests.has(errReqId)) {
@@ -72,7 +76,7 @@ export class QuickFixClient {
      * Initializes the WASM backend in the worker.
      * @param options - Configuration options for the renderer.
      */
-    async init(options: RendererOptions): Promise<void> {
+    async init(options: InitOptions = {}): Promise<void> {
         return new Promise((resolve, reject) => {
             this.initResolver = resolve;
             this.initRejecter = reject;
@@ -185,6 +189,50 @@ export class QuickFixClient {
                 type: 'FINAL_RENDER',
                 payload: { requestId, imageData: imageData || undefined, width, height, adjustments }
             } as WorkerMessage, transfer);
+        });
+    }
+
+    /**
+     * Keeps an RGBA image in the worker that masks and patches refer to by its name.
+     * It has to arrive before the first render that uses it.
+     */
+    setNamedImage(name: string, data: ArrayBuffer, width: number, height: number): void {
+        this.worker.postMessage(
+            { type: 'SET_NAMED_IMAGE', payload: { name, data, width, height } } as WorkerMessage,
+            [data]
+        );
+    }
+
+    removeNamedImage(name: string): void {
+        this.worker.postMessage({ type: 'REMOVE_NAMED_IMAGE', payload: { name } } as WorkerMessage);
+    }
+
+    /** How much a layer changes each pixel of the finished source image. */
+    layerMask(adjustments: QuickFixAdjustments, index: number, sourceId?: string): Promise<MaskImage> {
+        return this.request('LAYER_MASK', { adjustments, index, sourceId });
+    }
+
+    /** A place in the source image that looks like the surroundings of what `strokes` cover. */
+    healSource(strokes: Stroke[]): Promise<Position | null> {
+        return this.request('HEAL_SOURCE', { strokes });
+    }
+
+    /** Moves the edges of a mask to those in an RGBA image of the same size. */
+    refineMask(
+        data: ArrayBuffer,
+        mask: ArrayBuffer,
+        width: number,
+        height: number,
+        radius: number
+    ): Promise<Uint8Array> {
+        return this.request('REFINE_MASK', { data, mask, width, height, radius }, [data, mask]);
+    }
+
+    private request<T>(type: WorkerMessage['type'], payload: object, transfer: Transferable[] = []): Promise<T> {
+        const requestId = this.nextRequestId++;
+        return new Promise((resolve, reject) => {
+            this.pendingRequests.set(requestId, { resolve, reject });
+            this.worker.postMessage({ type, payload: { ...payload, requestId } } as WorkerMessage, transfer);
         });
     }
 

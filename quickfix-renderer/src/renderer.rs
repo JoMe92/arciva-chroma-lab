@@ -13,10 +13,23 @@ pub enum RendererError {
     RenderFailed(String),
 }
 
+/// A rendered RGBA frame. Cropping can make it smaller than the source.
+pub struct RenderedFrame {
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub histogram: Vec<u32>,
+}
+
 #[async_trait(?Send)]
 pub trait Renderer {
     /// Initialize the renderer with the given canvas (optional)
     async fn init(&mut self) -> Result<(), RendererError>;
+
+    /// Images, masks and repairs. The GPU backends do not have them.
+    fn pipeline(&mut self) -> Option<&mut crate::operations::PreviewPipeline> {
+        None
+    }
 
     /// Render a frame with the given settings and return the result as a buffer
     async fn render(
@@ -26,7 +39,7 @@ pub trait Renderer {
         height: u32,
         settings: &QuickFixAdjustments,
         source_id: Option<&str>,
-    ) -> Result<(Vec<u8>, Vec<u32>), RendererError>;
+    ) -> Result<RenderedFrame, RendererError>;
 
     /// Render directly to a canvas (if applicable)
     /// This is useful for the preview path to avoid readback

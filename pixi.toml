@@ -1,6 +1,6 @@
 [workspace]
 name = "chroma-lab"
-version = "0.1.0"
+version = "0.3.0"
 description = "Rust/WASM Quick Fix Renderer"
 authors = ["Antigravity <antigravity@google.com>"]
 channels = ["conda-forge"]
@@ -21,4 +21,5 @@ rust-std-wasm32-unknown-unknown = ">=1.75"
 nodejs = ">=20"
 pnpm = ">=8"
 binaryen = ">=116"
+wasm-pack = ">=0.13"
 

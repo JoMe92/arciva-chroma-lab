@@ -1,16 +1,19 @@
-use crate::renderer::{Renderer, RendererError};
+use crate::renderer::{RenderedFrame, Renderer, RendererError};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
 pub mod api_types;
+mod colors;
 pub mod geometry;
 pub mod lut_parser;
+pub mod masks;
 pub mod operations;
 pub mod renderer;
+pub mod retouch;
 pub mod shaders;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "webgl2"))]
 pub mod webgl;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
 pub mod webgpu;
 
 use api_types::{ProcessOptions, RendererOptions};
@@ -75,6 +78,8 @@ pub fn calculate_opaque_crop_rect(rotation_deg: f32, width: f32, height: f32) ->
 #[serde(rename_all = "camelCase")]
 pub struct CropSettings {
     pub rotation: Option<f32>,
+    // The TypeScript interface documents the snake_case spelling.
+    #[serde(alias = "aspect_ratio")]
     pub aspect_ratio: Option<f32>,
     pub rect: Option<CropRect>,
 }
@@ -86,6 +91,12 @@ pub struct ExposureSettings {
     pub contrast: Option<f32>,
     pub highlights: Option<f32>,
     pub shadows: Option<f32>,
+    /// The brightest tones, from -1 (darker) to 1 (brighter).
+    pub whites: Option<f32>,
+    /// The darkest tones, from -1 (darker) to 1 (brighter).
+    pub blacks: Option<f32>,
+    /// The middle, from -1 to 1. Black and white stay.
+    pub brightness: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -93,6 +104,10 @@ pub struct ExposureSettings {
 pub struct ColorSettings {
     pub temperature: Option<f32>,
     pub tint: Option<f32>,
+    /// From -1 (gray) to 1 (twice as colorful).
+    pub saturation: Option<f32>,
+    /// Like the saturation, but the paler a color is, the more it changes.
+    pub vibrance: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -140,6 +155,202 @@ pub struct CurvesSettings {
     pub red: Option<ChannelCurve>,
     pub green: Option<ChannelCurve>,
     pub blue: Option<ChannelCurve>,
+    /// Changes the brightness and keeps the color.
+    pub luminance: Option<ChannelCurve>,
+}
+
+/// The tones from `black` to `white` are spread from `out_black` to `out_white`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LevelRange {
+    pub black: f32,
+    pub white: f32,
+    /// More than 1 makes the middle brighter.
+    pub gamma: f32,
+    pub out_black: f32,
+    pub out_white: f32,
+}
+
+impl Default for LevelRange {
+    fn default() -> Self {
+        Self {
+            black: 0.0,
+            white: 1.0,
+            gamma: 1.0,
+            out_black: 0.0,
+            out_white: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LevelsSettings {
+    pub master: Option<LevelRange>,
+    pub red: Option<LevelRange>,
+    pub green: Option<LevelRange>,
+    pub blue: Option<LevelRange>,
+}
+
+/// What the scan of a negative shows for black and white, from 0 to 1.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NegativeRange {
+    /// The film without a picture, such as the space between two photos.
+    pub base: f32,
+    /// The densest part, which becomes white.
+    pub dense: f32,
+    /// More than 1 makes the middle brighter.
+    pub gamma: f32,
+}
+
+impl Default for NegativeRange {
+    fn default() -> Self {
+        Self {
+            base: 1.0,
+            dense: 0.0,
+            gamma: 1.0,
+        }
+    }
+}
+
+/// Each channel has its own range, which takes away the orange of color film.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NegativeSettings {
+    pub red: NegativeRange,
+    pub green: NegativeRange,
+    pub blue: NegativeRange,
+}
+
+/// One color wheel.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GradingWheel {
+    pub hue: f32,        // 0..360
+    pub saturation: f32, // 0..1
+    pub luminance: f32,  // -1..1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ColorGradingSettings {
+    pub shadows: GradingWheel,
+    pub midtones: GradingWheel,
+    pub highlights: GradingWheel,
+    pub global: GradingWheel,
+    /// How much the three parts overlap, from 0 to 1.
+    pub blending: f32,
+    /// More than 0 makes more tones shadows, less than 0 highlights.
+    pub balance: f32,
+}
+
+impl Default for ColorGradingSettings {
+    fn default() -> Self {
+        Self {
+            shadows: GradingWheel::default(),
+            midtones: GradingWheel::default(),
+            highlights: GradingWheel::default(),
+            global: GradingWheel::default(),
+            blending: 0.5,
+            balance: 0.0,
+        }
+    }
+}
+
+/// Shades of gray instead of colors. Each value makes a color darker (-1) or brighter (1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BlackWhiteSettings {
+    /// Switched off, the photo keeps its colors and the settings their values.
+    pub enabled: bool,
+    pub red: f32,
+    pub orange: f32,
+    pub yellow: f32,
+    pub green: f32,
+    pub aqua: f32,
+    pub blue: f32,
+    pub purple: f32,
+    pub magenta: f32,
+}
+
+impl Default for BlackWhiteSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            red: 0.0,
+            orange: 0.0,
+            yellow: 0.0,
+            green: 0.0,
+            aqua: 0.0,
+            blue: 0.0,
+            purple: 0.0,
+            magenta: 0.0,
+        }
+    }
+}
+
+/// Changes colors that are similar to one that was picked, given as HSL.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PointColor {
+    pub hue: f32,        // 0..360
+    pub saturation: f32, // 0..1
+    pub luminance: f32,  // 0..1
+    /// Colors further away than this do not change.
+    pub hue_range: f32, // degrees
+    pub saturation_range: f32,
+    pub luminance_range: f32,
+    // From -1 to 1, like those of `HslRangeSettings`.
+    pub hue_shift: f32,
+    pub saturation_shift: f32,
+    pub luminance_shift: f32,
+    /// How much similar colors become the picked one, from 0 to 1. Evens out skin.
+    pub uniformity: f32,
+}
+
+impl Default for PointColor {
+    fn default() -> Self {
+        Self {
+            hue: 0.0,
+            saturation: 0.0,
+            luminance: 0.0,
+            hue_range: 30.0,
+            saturation_range: 0.5,
+            luminance_range: 0.5,
+            hue_shift: 0.0,
+            saturation_shift: 0.0,
+            luminance_shift: 0.0,
+            uniformity: 0.0,
+        }
+    }
+}
+
+impl PointColor {
+    pub(crate) fn changes(&self) -> bool {
+        let shifts = [
+            self.hue_shift,
+            self.saturation_shift,
+            self.luminance_shift,
+            self.uniformity,
+        ];
+        shifts.iter().any(|shift| *shift != 0.0)
+    }
+}
+
+/// Removes color fringes at strong edges, from 0 to 1.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DefringeSettings {
+    pub purple: f32,
+    pub green: f32,
+}
+
+/// Contrast of fine structures, between sharpening and clarity.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextureSettings {
+    pub amount: f32, // -1.0 to 1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -161,7 +372,7 @@ pub struct SplitToningSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct HslSettings {
     pub red: HslRangeSettings,
     pub orange: HslRangeSettings,
@@ -192,6 +403,100 @@ pub struct QuickFixAdjustments {
     pub clarity: Option<ClaritySettings>,
     pub dehaze: Option<DehazeSettings>,
     pub distortion: Option<LensDistortionSettings>,
+
+    pub levels: Option<LevelsSettings>,
+    pub color_grading: Option<ColorGradingSettings>,
+    pub black_white: Option<BlackWhiteSettings>,
+    pub point_colors: Option<Vec<PointColor>>,
+    pub texture: Option<TextureSettings>,
+    pub defringe: Option<DefringeSettings>,
+    /// Turns the scan of a negative into a photo, before all other tones and colors.
+    pub negative: Option<NegativeSettings>,
+
+    /// Repairs of single places, applied before everything else.
+    pub retouch: Option<Vec<retouch::Retouch>>,
+    /// Adjustments of parts of the photo, the lowest layer first.
+    pub layers: Option<Vec<Layer>>,
+}
+
+/// Adjustments that a layer can have. The others only make sense for a whole photo.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LayerAdjustments {
+    pub exposure: Option<ExposureSettings>,
+    pub color: Option<ColorSettings>,
+    pub curves: Option<CurvesSettings>,
+    pub hsl: Option<HslSettings>,
+    pub split_toning: Option<SplitToningSettings>,
+    pub dehaze: Option<DehazeSettings>,
+    pub clarity: Option<ClaritySettings>,
+    pub sharpen: Option<SharpenSettings>,
+    pub levels: Option<LevelsSettings>,
+    pub color_grading: Option<ColorGradingSettings>,
+    pub black_white: Option<BlackWhiteSettings>,
+    pub point_colors: Option<Vec<PointColor>>,
+    pub texture: Option<TextureSettings>,
+}
+
+impl LayerAdjustments {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.exposure.is_none()
+            && self.color.is_none()
+            && self.curves.is_none()
+            && self.hsl.is_none()
+            && self.split_toning.is_none()
+            && self.dehaze.is_none()
+            && self.clarity.is_none()
+            && self.sharpen.is_none()
+            && self.levels.is_none()
+            && self.color_grading.is_none()
+            && self.black_white.is_none()
+            && self.point_colors.is_none()
+            && self.texture.is_none()
+    }
+
+    pub(crate) fn to_adjustments(&self) -> QuickFixAdjustments {
+        let layer = self.clone();
+        QuickFixAdjustments {
+            exposure: layer.exposure,
+            color: layer.color,
+            curves: layer.curves,
+            hsl: layer.hsl,
+            split_toning: layer.split_toning,
+            dehaze: layer.dehaze,
+            clarity: layer.clarity,
+            sharpen: layer.sharpen,
+            levels: layer.levels,
+            color_grading: layer.color_grading,
+            black_white: layer.black_white,
+            point_colors: layer.point_colors,
+            texture: layer.texture,
+            ..Default::default()
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn full() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Layer {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// From 0 to 1.
+    #[serde(default = "full")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub adjustments: LayerAdjustments,
+    /// Without any part, the layer changes the whole photo.
+    #[serde(default)]
+    pub mask: Vec<masks::MaskPart>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -209,6 +514,9 @@ pub struct SharpenSettings {
     pub amount: f32,    // 0.0 to 1.0 (or higher)
     pub radius: f32,    // 0.0 to ... px
     pub threshold: f32, // 0.0 to 255.0
+    /// From 0 (everything) to 1 (only strong edges).
+    #[serde(default)]
+    pub masking: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -255,6 +563,11 @@ export class QuickFixRenderer {
   render_to_canvas(data: Uint8Array, width: number, height: number, adjustments: QuickFixAdjustments, canvas: HTMLCanvasElement): Promise<void>;
   final_render(data: Uint8Array, width: number, height: number, adjustments: QuickFixAdjustments): Promise<FrameResult>;
   set_lut(lut: LutResult, id?: string): Promise<void>;
+  /** Keeps an RGBA image that masks and patches can refer to by its name. */
+  set_image(name: string, data: Uint8Array, width: number, height: number): void;
+  remove_image(name: string): void;
+  /** How much a layer changes each pixel of the finished frame, from 0 to 255. */
+  layer_mask(data: Uint8Array, width: number, height: number, adjustments: QuickFixAdjustments, index: number): MaskResult;
 }
 
 export function get_opaque_crop(rotation_deg: number, width: number, height: number): CropRect;
@@ -272,11 +585,18 @@ export interface ExposureSettings {
     highlight_saturation?: number;
     shadows?: number;
     shadow_saturation?: number;
+    /** The brightest and the darkest tones, from -1 (darker) to 1 (brighter). */
+    whites?: number;
+    blacks?: number;
+    /** The middle, from -1 to 1. Black and white stay. */
+    brightness?: number;
 }
 
 export interface ColorSettings {
     temperature?: number;
     tint?: number;
+    saturation?: number;
+    vibrance?: number;
 }
 
 export interface GrainSettings {
@@ -303,6 +623,95 @@ export interface CurvesSettings {
     red?: ChannelCurve;
     green?: ChannelCurve;
     blue?: ChannelCurve;
+    /** Changes the brightness and keeps the color. */
+    luminance?: ChannelCurve;
+}
+
+/** The tones from `black` to `white` are spread from `outBlack` to `outWhite`. */
+export interface LevelRange {
+    black?: number;
+    white?: number;
+    /** More than 1 makes the middle brighter. */
+    gamma?: number;
+    outBlack?: number;
+    outWhite?: number;
+}
+
+export interface LevelsSettings {
+    master?: LevelRange;
+    red?: LevelRange;
+    green?: LevelRange;
+    blue?: LevelRange;
+}
+
+/** What the scan of a negative shows for black and white, from 0 to 1. */
+export interface NegativeRange {
+    /** The film without a picture, such as the space between two photos. */
+    base?: number;
+    /** The densest part, which becomes white. */
+    dense?: number;
+    /** More than 1 makes the middle brighter. */
+    gamma?: number;
+}
+
+/** Each channel has its own range, which takes away the orange of color film. */
+export interface NegativeSettings {
+    red?: NegativeRange;
+    green?: NegativeRange;
+    blue?: NegativeRange;
+}
+
+export interface GradingWheel {
+    /** From 0 to 360. */
+    hue?: number;
+    /** From 0 to 1. */
+    saturation?: number;
+    /** From -1 to 1. */
+    luminance?: number;
+}
+
+export interface ColorGradingSettings {
+    shadows?: GradingWheel;
+    midtones?: GradingWheel;
+    highlights?: GradingWheel;
+    global?: GradingWheel;
+    /** How much the three parts overlap, from 0 to 1. The default is 0.5. */
+    blending?: number;
+    /** More than 0 makes more tones shadows, less than 0 highlights. */
+    balance?: number;
+}
+
+/** Shades of gray. Each value makes a color darker (-1) or brighter (1). */
+export type BlackWhiteSettings = { enabled?: boolean } & Partial<Record<keyof HslSettings, number>>;
+
+/** Changes colors that are similar to one that was picked, given as HSL. */
+export interface PointColor {
+    /** From 0 to 360. */
+    hue: number;
+    saturation: number;
+    luminance: number;
+    /** Colors further away do not change. In degrees, 30 by default. */
+    hueRange?: number;
+    /** 0.5 by default. */
+    saturationRange?: number;
+    luminanceRange?: number;
+    /** From -1 to 1. */
+    hueShift?: number;
+    saturationShift?: number;
+    luminanceShift?: number;
+    /** How much similar colors become the picked one, from 0 to 1. */
+    uniformity?: number;
+}
+
+/** Removes color fringes at strong edges, from 0 to 1. */
+export interface DefringeSettings {
+    purple?: number;
+    green?: number;
+}
+
+export interface TextureSettings {
+    /** From -1 to 1. */
+    amount: number;
 }
 
 export interface HslRangeSettings {
@@ -341,6 +750,8 @@ export interface SharpenSettings {
     amount: number;
     radius: number;
     threshold: number;
+    /** From 0 (everything) to 1 (only strong edges). */
+    masking?: number;
 }
 
 export interface ClaritySettings {
@@ -381,13 +792,97 @@ export interface QuickFixAdjustments {
     clarity?: ClaritySettings;
     dehaze?: DehazeSettings;
     distortion?: LensDistortionSettings;
+    levels?: LevelsSettings;
+    colorGrading?: ColorGradingSettings;
+    blackWhite?: BlackWhiteSettings;
+    pointColors?: PointColor[];
+    texture?: TextureSettings;
+    defringe?: DefringeSettings;
+    /** Turns the scan of a negative into a photo, before all other tones and colors. */
+    negative?: NegativeSettings;
+    /** Repairs of single places, applied before everything else. */
+    retouch?: Retouch[];
+    /** Adjustments of parts of the photo, the lowest layer first. At most 16. */
+    layers?: Layer[];
 }
+
+/** Fractions of the width and height of the photo before geometry and crop. */
+export type Position = [number, number];
+
+/** A line drawn with a round brush. */
+export interface Stroke {
+    /** `x, y, x, y, …`, as in `Position`. */
+    points: number[];
+    /** Fraction of the long edge of the photo. */
+    radius: number;
+    /** From 0 (soft) to 1 (sharp). */
+    hardness?: number;
+    opacity?: number;
+    /** Takes away what earlier strokes painted. */
+    erase?: boolean;
+}
+
+export type MaskShape =
+    /** Everything before `from`, nothing after `to`. */
+    | { type: "linear"; from: Position; to: Position }
+    /** The inside of an ellipse. The radii are fractions of the long edge. */
+    | { type: "radial"; center: Position; radius: [number, number]; angle?: number; feather?: number }
+    | { type: "brush"; strokes: Stroke[] }
+    /** The brightness of an image of the whole photo, see `set_image`. */
+    | { type: "image"; image: string; quarters?: number; feather?: number }
+    /** By brightness before all adjustments, from 0 to 1. */
+    | { type: "luma"; min: number; max: number; feather?: number }
+    /** By color before all adjustments, red, green and blue from 0 to 1. */
+    | { type: "color"; color: [number, number, number]; tolerance: number; feather?: number };
+
+/** `op` says how a part changes the mask of the parts before it. */
+export type MaskPart = MaskShape & { op?: "add" | "subtract" | "intersect"; invert?: boolean };
+
+export type LayerAdjustments = Pick<QuickFixAdjustments,
+    "exposure" | "color" | "curves" | "hsl" | "splitToning" | "dehaze" | "clarity" | "sharpen" |
+    "levels" | "colorGrading" | "blackWhite" | "pointColors" | "texture">;
+
+export interface Layer {
+    enabled?: boolean;
+    opacity?: number;
+    adjustments?: LayerAdjustments;
+    /** Without any part, the layer changes the whole photo. */
+    mask?: MaskPart[];
+}
+
+export type Retouch =
+    /** `offset` leads from the place to its source, as fractions of width and height. */
+    | { type: "clone" | "heal"; strokes: Stroke[]; offset: Position; opacity?: number }
+    /** An image instead of the part `[x, y, width, height]`, see `set_image`. */
+    | { type: "patch"; image: string; rect: [number, number, number, number]; quarters?: number; opacity?: number };
+
+/** A source for healing that looks like the surroundings, or undefined without room for one. */
+export function find_heal_source(data: Uint8Array, width: number, height: number, strokes: Stroke[]): Position | undefined;
 
 "#;
 
 impl QuickFixAdjustments {
     pub fn new() -> QuickFixAdjustments {
         QuickFixAdjustments::default()
+    }
+
+    /// Images that have to be there for a complete result, each once.
+    pub fn image_names(&self) -> Vec<&str> {
+        let retouch = self.retouch.iter().flatten().filter_map(|step| match step {
+            retouch::Retouch::Patch { image, .. } => Some(image.as_str()),
+            _ => None,
+        });
+        let layers = self.layers.iter().flatten();
+        let masks = layers
+            .flat_map(|layer| &layer.mask)
+            .filter_map(|part| match &part.shape {
+                masks::MaskShape::Image { image, .. } => Some(image.as_str()),
+                _ => None,
+            });
+        let mut names: Vec<&str> = retouch.chain(masks).collect();
+        names.sort_unstable();
+        names.dedup();
+        names
     }
 }
 
@@ -409,6 +904,49 @@ impl FrameResult {
     pub fn histogram(&self) -> Vec<u32> {
         self.histogram.clone()
     }
+}
+
+/// One value for each pixel.
+#[wasm_bindgen]
+pub struct MaskResult {
+    data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[wasm_bindgen]
+impl MaskResult {
+    #[wasm_bindgen(getter)]
+    pub fn data(&self) -> Vec<u8> {
+        self.data.clone()
+    }
+}
+
+fn rgba_image(data: &[u8], width: u32, height: u32) -> Result<image::RgbaImage, String> {
+    if width == 0 || height == 0 {
+        return Err("Invalid buffer size".to_string());
+    }
+    image::RgbaImage::from_raw(width, height, data.to_vec())
+        .ok_or_else(|| "Invalid buffer size".to_string())
+}
+
+#[wasm_bindgen(skip_typescript)]
+pub fn find_heal_source(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    strokes: JsValue,
+) -> Result<Option<Vec<f32>>, JsValue> {
+    let strokes: Vec<masks::Stroke> = serde_wasm_bindgen::from_value(strokes)?;
+    let photo = rgba_image(data, width, height)?;
+    Ok(retouch::find_source(&photo, &strokes).map(|offset| offset.to_vec()))
+}
+
+/// Moves the edges of a mask, one value per pixel, to those in an RGBA photo of the same
+/// size. `radius` is how far an edge can move, in pixels.
+#[wasm_bindgen]
+pub fn refine_mask(data: &[u8], mask: &[u8], width: u32, height: u32, radius: u32) -> Vec<u8> {
+    masks::refine(data, mask, width as usize, height as usize, radius as usize)
 }
 
 // Legacy CPU synchronous entry point - kept for backward compat or direct usage
@@ -437,6 +975,7 @@ pub fn process_frame_sync(
 struct CpuRenderer {
     luts: std::collections::HashMap<String, (Vec<f32>, u32)>,
     active_lut: Option<String>,
+    pipeline: operations::PreviewPipeline,
 }
 
 #[async_trait::async_trait(?Send)]
@@ -459,6 +998,10 @@ impl Renderer for CpuRenderer {
         Ok(())
     }
 
+    fn pipeline(&mut self) -> Option<&mut operations::PreviewPipeline> {
+        Some(&mut self.pipeline)
+    }
+
     async fn render(
         &mut self,
         data: &[u8],
@@ -466,10 +1009,7 @@ impl Renderer for CpuRenderer {
         height: u32,
         settings: &QuickFixAdjustments,
         _source_id: Option<&str>,
-    ) -> Result<(Vec<u8>, Vec<u32>), RendererError> {
-        // We need to copy data because process_frame_internal takes &mut [u8]
-        let mut data_vec = data.to_vec();
-
+    ) -> Result<RenderedFrame, RendererError> {
         // Pass LUT data if available
         // First check settings for ID
         let lut_id = settings
@@ -482,10 +1022,16 @@ impl Renderer for CpuRenderer {
             .and_then(|id| self.luts.get(id))
             .map(|(d, s)| (d.as_slice(), *s));
 
-        let (res, _, _, histogram) =
-            operations::process_frame_internal(&mut data_vec, width, height, settings, lut_ref)
-                .map_err(RendererError::RenderFailed)?;
-        Ok((res, histogram))
+        let (data, width, height, histogram) = self
+            .pipeline
+            .process(data, width, height, settings, lut_ref)
+            .map_err(RendererError::RenderFailed)?;
+        Ok(RenderedFrame {
+            data,
+            width,
+            height,
+            histogram,
+        })
     }
     async fn render_to_canvas(
         &mut self,
@@ -496,20 +1042,14 @@ impl Renderer for CpuRenderer {
         canvas: &web_sys::HtmlCanvasElement,
         _source_id: Option<&str>,
     ) -> Result<(), RendererError> {
-        let mut data_vec = data.to_vec();
-
         if let Some(lut_settings) = &settings.lut {
             if let Some(id) = &lut_settings.external_id {
                 let lut_ref = self.luts.get(id).map(|(d, s)| (d.as_slice(), *s));
 
-                let (res, w, h, _) = operations::process_frame_internal(
-                    &mut data_vec,
-                    width,
-                    height,
-                    settings,
-                    lut_ref,
-                )
-                .map_err(RendererError::RenderFailed)?;
+                let (res, w, h, _) = self
+                    .pipeline
+                    .process(data, width, height, settings, lut_ref)
+                    .map_err(RendererError::RenderFailed)?;
                 // Copy canvas stuff...
                 if canvas.width() != w || canvas.height() != h {
                     canvas.set_width(w);
@@ -545,9 +1085,10 @@ impl Renderer for CpuRenderer {
             .and_then(|id| self.luts.get(id))
             .map(|(d, s)| (d.as_slice(), *s));
 
-        let (res, w, h, _) =
-            operations::process_frame_internal(&mut data_vec, width, height, settings, lut_ref)
-                .map_err(RendererError::RenderFailed)?;
+        let (res, w, h, _) = self
+            .pipeline
+            .process(data, width, height, settings, lut_ref)
+            .map_err(RendererError::RenderFailed)?;
 
         if canvas.width() != w || canvas.height() != h {
             canvas.set_width(w);
@@ -593,8 +1134,8 @@ impl QuickFixRenderer {
 
         let force = options.preferred_backend.as_deref();
 
-        // 1. Try WebGPU (WASM only)
-        #[cfg(target_arch = "wasm32")]
+        // 1. Try WebGPU
+        #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
         if force.is_none() || force == Some("webgpu") {
             let mut renderer = webgpu::WebGpuRenderer::new();
             if renderer.init().await.is_ok() {
@@ -608,8 +1149,8 @@ impl QuickFixRenderer {
             }
         }
 
-        // 2. Try WebGL2 (WASM only)
-        #[cfg(target_arch = "wasm32")]
+        // 2. Try WebGL2
+        #[cfg(all(target_arch = "wasm32", feature = "webgl2"))]
         if force.is_none() || force == Some("webgl2") {
             let mut renderer = webgl::WebGlRenderer::new();
             if renderer.init().await.is_ok() {
@@ -624,26 +1165,21 @@ impl QuickFixRenderer {
         }
 
         // 3. Fallback to CPU
-        // 3. Fallback to CPU
         if force.is_none() || force == Some("cpu") {
             return Ok(QuickFixRenderer {
                 renderer: Box::new(CpuRenderer {
                     luts: std::collections::HashMap::new(),
                     active_lut: None,
+                    pipeline: Default::default(),
                 }),
                 backend_name: "cpu".to_string(),
                 lut_cache: None,
             });
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        if force == Some("webgpu") || force == Some("webgl2") {
-            return Err(JsValue::from_str(
-                "WebGPU/WebGL2 not supported on this platform",
-            ));
-        }
-
-        Err(JsValue::from_str("No suitable backend found"))
+        Err(JsValue::from_str(
+            "The requested backend is not part of this build",
+        ))
     }
 
     #[wasm_bindgen(getter)]
@@ -661,29 +1197,27 @@ impl QuickFixRenderer {
     ) -> Result<FrameResult, JsValue> {
         let adjustments: QuickFixAdjustments = serde_wasm_bindgen::from_value(adjustments)?;
 
-        // Debug Log
-        use web_sys::console;
-        console::log_1(
-            &format!(
-                "WASM: Processing frame. Crop rect: {:?}",
-                adjustments.crop.as_ref().and_then(|c| c.rect.as_ref())
-            )
-            .into(),
-        );
-
         let source_id = options.as_ref().and_then(|o| o.source_id.as_deref());
 
-        let (result_data, histogram) = self
-            .renderer
-            .render(data, width, height, &adjustments, source_id)
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let frame = match self.crop_for_gpu(data, width, height, &adjustments).await? {
+            Some((data, width, height, effects)) => {
+                self.renderer
+                    .render(&data, width, height, &effects, None)
+                    .await
+            }
+            None => {
+                self.renderer
+                    .render(data, width, height, &adjustments, source_id)
+                    .await
+            }
+        }
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
         Ok(FrameResult {
-            data: result_data,
-            width,
-            height,
-            histogram,
+            data: frame.data,
+            width: frame.width,
+            height: frame.height,
+            histogram: frame.histogram,
         })
     }
 
@@ -691,6 +1225,7 @@ impl QuickFixRenderer {
         // lut is expected to be { data: Float32Array, size: number }
         // We can deserialize it into LutResult struct
         let lut: LutResult = serde_wasm_bindgen::from_value(lut)?;
+        lut_parser::check_lut(&lut.data, lut.size)?;
         self.renderer
             .set_lut(id.as_deref(), &lut.data, lut.size)
             .await
@@ -699,6 +1234,45 @@ impl QuickFixRenderer {
         // Cache for CPU final export
         self.lut_cache = Some((lut.data, lut.size));
         Ok(())
+    }
+
+    #[wasm_bindgen(skip_typescript)]
+    pub fn set_image(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<(), JsValue> {
+        let image = rgba_image(data, width, height)?;
+        self.pipeline()?.set_image(name, image);
+        Ok(())
+    }
+
+    #[wasm_bindgen(skip_typescript)]
+    pub fn remove_image(&mut self, name: &str) -> Result<(), JsValue> {
+        self.pipeline()?.remove_image(name);
+        Ok(())
+    }
+
+    #[wasm_bindgen(skip_typescript)]
+    pub fn layer_mask(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        adjustments: JsValue,
+        index: usize,
+    ) -> Result<MaskResult, JsValue> {
+        let adjustments: QuickFixAdjustments = serde_wasm_bindgen::from_value(adjustments)?;
+        let (data, width, height) =
+            self.pipeline()?
+                .layer_mask(data, width, height, &adjustments, index)?;
+        Ok(MaskResult {
+            data,
+            width,
+            height,
+        })
     }
 
     // Keep render_to_canvas for convenience if passing a canvas directly
@@ -713,11 +1287,19 @@ impl QuickFixRenderer {
         let adjustments: QuickFixAdjustments = serde_wasm_bindgen::from_value(adjustments)?;
         // source_id not supported in simple render_to_canvas yet or need options?
         // For now pass None.
-        self.renderer
-            .render_to_canvas(data, width, height, &adjustments, &canvas, None)
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        Ok(())
+        match self.crop_for_gpu(data, width, height, &adjustments).await? {
+            Some((data, width, height, effects)) => {
+                self.renderer
+                    .render_to_canvas(&data, width, height, &effects, &canvas, None)
+                    .await
+            }
+            None => {
+                self.renderer
+                    .render_to_canvas(data, width, height, &adjustments, &canvas, None)
+                    .await
+            }
+        }
+        .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     pub async fn final_render(
@@ -729,37 +1311,7 @@ impl QuickFixRenderer {
     ) -> Result<FrameResult, JsValue> {
         let adjustments: QuickFixAdjustments = serde_wasm_bindgen::from_value(adjustments)?;
 
-        // Debug Log
-        use web_sys::console;
-        console::log_1(&"WASM: Starting final_render (tiled)".into());
-
-        // Extract LUT if available in CPU renderer or passed separately?
-        // Currently final_render doesn't support WebGPU/WebGL backends easily because they are coupled to context.
-        // It makes sense to run final_render on CPU to avoid GPU limits for huge exports, or implementing tiled GPU usage.
-        // Given the requirement "process full-resolution... without crashing", CPU tiling is safest.
-
-        // We'll borrow LUT from the renderer if it's a CpuRenderer, or we might need to properly pass it.
-        // But `self.renderer` is a trait object.
-        // Actually, we can just strictly use the CPU implementation for final export for now.
-        // Or we should update the Renderer trait to support `final_render`.
-        // Simplest: Call operations::final_render_tiled directly here.
-        // But what about LUT?
-        // We can expose LUT getter in Renderer trait or just ignore LUT for now if not critical, OR better:
-        // Assume user passed LUT in `adjustments.lut` but the DATA is separate.
-        // The `QuickFixRenderer` has a `set_lut` method.
-        // But `operations::final_render_tiled` takes `lut_buffer`.
-        // We don't have easy access to the LUT stored inside `Box<dyn Renderer>`.
-        // But wait, `CpuRenderer` has `lut` field.
-        // If we cast `self.renderer` to `CpuRenderer`, we can get it.
-        // But if `self.renderer` is `WebGpuRenderer`, the LUT is in a texture.
-        // So for `final_render`, we might need the user to re-supply the LUT or cache it in `QuickFixRenderer`.
-
-        // Strategy: Add `lut_cache` to `QuickFixRenderer` struct in `lib.rs`!
-        // When `set_lut` is called, store it there too.
-
-        // For now, let's implement the method and use a workaround or fix the struct.
-        // I will just modify the struct fields in a moment.
-
+        // Exports always run on the CPU: tiles avoid GPU texture limits.
         // Use cached LUT
         let lut_ref = self.lut_cache.as_ref().map(|(d, s)| (d.as_slice(), *s));
 
@@ -775,6 +1327,61 @@ impl QuickFixRenderer {
             height: h,
             histogram,
         })
+    }
+}
+
+impl QuickFixRenderer {
+    fn pipeline(&mut self) -> Result<&mut operations::PreviewPipeline, JsValue> {
+        let missing = || JsValue::from_str("Only the CPU backend has layers and repairs");
+        self.renderer.pipeline().ok_or_else(missing)
+    }
+
+    /// The GPU backends always draw at the size of their input, which would
+    /// stretch a cropped photo. This applies geometry and crop first and returns
+    /// the cropped pixels with the adjustments that are left to render.
+    async fn crop_for_gpu(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        adjustments: &QuickFixAdjustments,
+    ) -> Result<Option<(Vec<u8>, u32, u32, QuickFixAdjustments)>, JsValue> {
+        let Some(crop) = &adjustments.crop else {
+            return Ok(None);
+        };
+        let region = operations::crop_region(width, height, crop);
+        if self.backend_name == "cpu" || region == (0, 0, width, height) {
+            return Ok(None);
+        }
+
+        let rotates = crop.rotation.is_some_and(|rotation| rotation.abs() > 1e-5);
+        let cropped =
+            if rotates || adjustments.geometry.is_some() || adjustments.distortion.is_some() {
+                let geometry = QuickFixAdjustments {
+                    crop: Some(CropSettings {
+                        rotation: crop.rotation,
+                        ..Default::default()
+                    }),
+                    geometry: adjustments.geometry.clone(),
+                    distortion: adjustments.distortion.clone(),
+                    ..Default::default()
+                };
+                let frame = self
+                    .renderer
+                    .render(data, width, height, &geometry, None)
+                    .await
+                    .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                operations::copy_region(&frame.data, width, region)
+            } else {
+                operations::copy_region(data, width, region)
+            };
+        let effects = QuickFixAdjustments {
+            crop: None,
+            geometry: None,
+            distortion: None,
+            ..adjustments.clone()
+        };
+        Ok(Some((cropped, region.2, region.3, effects)))
     }
 }
 
@@ -821,8 +1428,8 @@ mod tests {
     fn test_deterministic_grain() {
         let width = 100;
         let height = 100;
-        let mut data1 = vec![128u8; (width * height * 4) as usize];
-        let mut data2 = vec![128u8; (width * height * 4) as usize];
+        let data1 = vec![128u8; (width * height * 4) as usize];
+        let data2 = vec![128u8; (width * height * 4) as usize];
 
         let adj = QuickFixAdjustments {
             grain: Some(GrainSettings {
@@ -833,10 +1440,8 @@ mod tests {
             ..Default::default()
         };
 
-        let res1 =
-            operations::process_frame_internal(&mut data1, width, height, &adj, None).unwrap();
-        let res2 =
-            operations::process_frame_internal(&mut data2, width, height, &adj, None).unwrap();
+        let res1 = operations::process_frame_internal(&data1, width, height, &adj, None).unwrap();
+        let res2 = operations::process_frame_internal(&data2, width, height, &adj, None).unwrap();
 
         assert_eq!(
             res1.0, res2.0,
@@ -848,9 +1453,9 @@ mod tests {
     fn test_pipeline_no_panic() {
         let width = 10;
         let height = 10;
-        let mut data = vec![0u8; (width * height * 4) as usize];
+        let data = vec![0u8; (width * height * 4) as usize];
         let adj = QuickFixAdjustments::default();
-        let res = operations::process_frame_internal(&mut data, width, height, &adj, None);
+        let res = operations::process_frame_internal(&data, width, height, &adj, None);
         assert!(res.is_ok());
     }
 
@@ -959,6 +1564,7 @@ mod tests {
         let mut renderer = CpuRenderer {
             luts: std::collections::HashMap::new(),
             active_lut: None,
+            pipeline: Default::default(),
         };
 
         // LUT A: Red tint (R=1.0, G=0.0, B=0.0)
@@ -996,9 +1602,10 @@ mod tests {
             ..Default::default()
         };
 
-        let (res_a, _) =
+        let res_a =
             futures::executor::block_on(renderer.render(&input_data, width, 1, &settings_a, None))
-                .unwrap();
+                .unwrap()
+                .data;
 
         assert!(res_a[0] > 200); // Red
         assert!(res_a[1] < 50); // Green
@@ -1014,9 +1621,10 @@ mod tests {
             ..Default::default()
         };
 
-        let (res_b, _) =
+        let res_b =
             futures::executor::block_on(renderer.render(&input_data, width, 1, &settings_b, None))
-                .unwrap();
+                .unwrap()
+                .data;
 
         assert!(res_b[0] < 50); // Red
         assert!(res_b[2] > 200); // Blue
@@ -1031,9 +1639,10 @@ mod tests {
             ..Default::default()
         };
 
-        let (res_c, _) =
+        let res_c =
             futures::executor::block_on(renderer.render(&input_data, width, 1, &settings_c, None))
-                .unwrap();
+                .unwrap()
+                .data;
         // Should be original gray
         assert!((res_c[0] as i32 - 128).abs() < 5);
         assert!((res_c[1] as i32 - 128).abs() < 5);

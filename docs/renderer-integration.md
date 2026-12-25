@@ -17,13 +17,13 @@ graph TD
     subgraph "Web Worker"
         Worker[Worker Script]
         WASM[WASM Renderer]
-        GPU[WebGPU / WebGL2]
+        CPU[CPU Backend]
     end
 
     UI -->|User Input| Client
     Client -->|"RENDER(settings)"| Worker
     Worker -->|Calls| WASM
-    WASM -->|Draws to| GPU
+    WASM -->|Renders with| CPU
     WASM -->|Returns Buffer| Worker
     Worker -->|"FRAME_READY(bitmap)"| Client
     Client -->|Updates| Canvas
@@ -36,14 +36,14 @@ graph TD
 Use the `QuickFixClient` wrapper to manage the worker.
 
 ```typescript
-import { QuickFixClient } from 'quickfix-renderer/pkg/client';
-import workerUrl from 'quickfix-renderer/pkg/worker.js?url'; // Vite syntax
+import { QuickFixClient } from '@JoMe92/quickfix-renderer/client.js';
+import workerUrl from '@JoMe92/quickfix-renderer/worker.js?url'; // Vite syntax
 
 // 1. Create Client
 const client = new QuickFixClient(workerUrl);
 
 // 2. Initialize WASM & Backend
-await client.init({ backend: 'auto' });
+await client.init({ preferredBackend: 'auto' });
 
 // 3. Set Source Image (Stateful Mode)
 // Transfers ownership of the buffer to the worker for efficiency
@@ -122,4 +122,34 @@ sequenceDiagram
 
 - **Check Network Tab**: Verify `worker.js` and `quickfix_renderer_bg.wasm` are loading correctly.
 - **Console Logs**: The worker logs initialization status and errors.
-- **Parity Testing**: If the WASM output looks different from the Python backend, use the `parity_test` suite in the renderer repo to compare outputs pixel-by-pixel.
+- **Another result on the server**: Arciva renders exports with the same Rust code. If a preview and an export differ, compare the versions of the npm package and of the crate first.
+
+## Layers, masks and repairs
+
+Only the CPU backend, which is the one in the npm package, has these.
+
+Order of all steps: repairs → distortion, geometry, crop → denoise → colors → layers, the lowest first → vignette → sharpen → grain.
+
+- **Positions** are fractions of the width and height of the photo before geometry and crop. **Lengths** are fractions of its long edge. A mask therefore stays on its subject when the crop changes, and fits a preview as well as the full size.
+- **`layers`**: each has its own adjustments, an opacity and a mask. A mask is a list of parts, each of which adds to, is subtracted from, or intersects with the parts before it. Without parts, the layer changes the whole photo.
+- **`retouch`**: `clone` and `heal` copy from `offset`; `find_heal_source` suggests one. `patch` puts an image in the place of a part of the photo.
+- **Images** for masks (`image`) and patches are not part of the adjustments, only their names. Hand them over with `set_image`, or `setNamedImage` of the client, before the first render. A layer whose image is missing changes nothing. For an export, check `QuickFixAdjustments::image_names` first and call `final_render_with_images`.
+
+```ts
+client.setNamedImage('person', rgba, width, height);
+await client.render(null, 0, 0, {
+  layers: [
+    {
+      opacity: 0.8,
+      adjustments: { exposure: { exposure: -0.7 } },
+      mask: [
+        { type: 'linear', from: [0.5, 0.1], to: [0.5, 0.6] },
+        { type: 'image', image: 'person', op: 'subtract' },
+      ],
+    },
+  ],
+  retouch: [
+    { type: 'heal', strokes: [{ points: [0.4, 0.3], radius: 0.01 }], offset: [0.05, 0] },
+  ],
+});
+```

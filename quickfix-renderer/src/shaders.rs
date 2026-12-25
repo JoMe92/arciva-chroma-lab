@@ -9,7 +9,7 @@ struct VertexOutput {
 struct Settings {
     // Geometry
     homography_matrix: mat3x3<f32>,
-    geo_padding: f32, // Padding to align 16 bytes? mat3x3 takes 3 vec3s.
+    saturation: f32, // Stands here to align what follows. mat3x3 takes 3 vec3s.
     // WGSL struct layout rules: mat3x3<f32> is 3 columns of vec3.
     // Each column is 16-byte aligned (vec3 is treated as vec4 size in uniform buffers usually).
     // So 3 * 16 = 48 bytes.
@@ -59,7 +59,7 @@ struct Settings {
     st_highlight_hue: f32,
     st_highlight_sat: f32,
     st_balance: f32,
-    padding3: f32,
+    vibrance: f32,
     distortion_k1: f32,
     distortion_k2: f32,
     hsl_enabled: f32,
@@ -477,6 +477,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let curved_color = vec3<f32>(curve_r, curve_g, curve_b);
     color = vec4<f32>(mix(color.rgb, curved_color, settings.curves_intensity), color.a);
 
+    // 5.1 Saturation
+    if (settings.saturation != 0.0 || settings.vibrance != 0.0) {
+        let base = clamp(color.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        let gray = dot(base, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let colorful = max(max(base.r, base.g), base.b) - min(min(base.r, base.g), base.b);
+        let factor = (1.0 + settings.saturation) * (1.0 + settings.vibrance * (1.0 - colorful));
+        let changed = clamp(gray + (base - gray) * factor, vec3<f32>(0.0), vec3<f32>(1.0));
+        color = vec4<f32>(changed, color.a);
+    }
+
     // 5.2 HSL Tuning
     if (settings.hsl_enabled > 0.5) {
         var hsl = rgb_to_hsl(color.rgb);
@@ -646,6 +656,8 @@ uniform float u_highlights;
 uniform float u_shadows;
 uniform float u_temp;
 uniform float u_tint;
+uniform float u_saturation;
+uniform float u_vibrance;
 uniform float u_grain_amount;
 uniform float u_grain_size;
 uniform vec2 u_src_size;
@@ -942,6 +954,15 @@ void main() {
     curved_col.g = texture(u_curves, vec2(color.g, 0.5)).g;
     curved_col.b = texture(u_curves, vec2(color.b, 0.5)).b;
     color.rgb = mix(color.rgb, curved_col, u_curves_intensity);
+
+    // 5.1 Saturation
+    if (u_saturation != 0.0 || u_vibrance != 0.0) {
+        vec3 base = clamp(color.rgb, 0.0, 1.0);
+        float gray = dot(base, vec3(0.2126, 0.7152, 0.0722));
+        float colorful = max(max(base.r, base.g), base.b) - min(min(base.r, base.g), base.b);
+        float factor = (1.0 + u_saturation) * (1.0 + u_vibrance * (1.0 - colorful));
+        color.rgb = clamp(gray + (base - gray) * factor, 0.0, 1.0);
+    }
 
     // 5.2 HSL Tuning
     // 5.2 HSL Tuning
