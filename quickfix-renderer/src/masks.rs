@@ -108,8 +108,12 @@ pub struct MaskPart {
 /// Images that adjustments refer to by name.
 pub type Images = HashMap<String, Arc<RgbaImage>>;
 
-/// An image for [`Images`] from RGBA pixels. None if their number does not fit.
+/// An image for [`Images`] from RGBA pixels. None if their number does not fit, or if
+/// there are none.
 pub fn named_image(width: u32, height: u32, rgba: Vec<u8>) -> Option<Arc<RgbaImage>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
     RgbaImage::from_raw(width, height, rgba).map(Arc::new)
 }
 
@@ -411,7 +415,10 @@ impl Drawings {
                 image,
                 quarters,
                 feather,
-            } => Drawing::from_image(images.get(image)?, *quarters, *feather),
+            } => {
+                let image = images.get(image).filter(|image| !image.is_empty())?;
+                Drawing::from_image(image, *quarters, *feather)
+            }
             _ => return None,
         };
         let drawing = Arc::new(drawing);
@@ -574,9 +581,15 @@ fn shape_values(
 ///
 /// `rgba` and `mask` have the same size. `radius` is how far an edge can move.
 pub fn refine(rgba: &[u8], mask: &[u8], width: usize, height: usize, radius: usize) -> Vec<u8> {
-    if rgba.len() != width * height * 4 || mask.len() != width * height || radius == 0 {
+    // On WebAssembly, the product can exceed `usize`.
+    let fits = width.checked_mul(height).is_some_and(|pixels| {
+        pixels > 0 && mask.len() == pixels && Some(rgba.len()) == pixels.checked_mul(4)
+    });
+    if !fits || radius == 0 {
         return mask.to_vec();
     }
+    // The window never needs to be larger than the photo.
+    let radius = radius.min(width.max(height));
     let guide: Vec<f32> = rgba.as_chunks::<4>().0.iter().map(brightness).collect();
     let mask: Vec<f32> = mask.iter().map(|value| *value as f32 / 255.0).collect();
     let mean = |values: &[f32]| box_mean(values, width, height, radius);

@@ -81,8 +81,8 @@ fn apply_repair(img: &mut RgbaImage, repair: &Repair, heal: bool) {
     let source = RgbaImage::from_fn(region.width, region.height, |x, y| {
         let limit = |value: i32, size: u32| value.clamp(0, size as i32 - 1) as u32;
         *img.get_pixel(
-            limit((region.x + x) as i32 + shift_x, width),
-            limit((region.y + y) as i32 + shift_y, height),
+            limit(((region.x + x) as i32).saturating_add(shift_x), width),
+            limit(((region.y + y) as i32).saturating_add(shift_y), height),
         )
     });
     let correction = heal.then(|| surroundings(img, &source, &cover, region));

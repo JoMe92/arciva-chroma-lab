@@ -563,6 +563,12 @@ export class QuickFixRenderer {
   render_to_canvas(data: Uint8Array, width: number, height: number, adjustments: QuickFixAdjustments, canvas: HTMLCanvasElement): Promise<void>;
   final_render(data: Uint8Array, width: number, height: number, adjustments: QuickFixAdjustments): Promise<FrameResult>;
   set_lut(lut: LutResult, id?: string): Promise<void>;
+  /**
+   * Keeps an RGBA photo that `process_frame` renders if it gets this name as the
+   * `sourceId` and no data. Only the CPU backend does this.
+   */
+  set_source(id: string, data: Uint8Array, width: number, height: number): void;
+  remove_source(id: string): void;
   /** Keeps an RGBA image that masks and patches can refer to by its name. */
   set_image(name: string, data: Uint8Array, width: number, height: number): void;
   remove_image(name: string): void;
@@ -928,6 +934,9 @@ impl MaskResult {
 }
 
 fn rgba_image(data: &[u8], width: u32, height: u32) -> Result<image::RgbaImage, String> {
+    if width == 0 || height == 0 {
+        return Err("Invalid buffer size".to_string());
+    }
     image::RgbaImage::from_raw(width, height, data.to_vec())
         .ok_or_else(|| "Invalid buffer size".to_string())
 }
@@ -1242,6 +1251,7 @@ impl QuickFixRenderer {
         // lut is expected to be { data: Float32Array, size: number }
         // We can deserialize it into LutResult struct
         let lut: LutResult = serde_wasm_bindgen::from_value(lut)?;
+        lut_parser::check_lut(&lut.data, lut.size)?;
         self.renderer
             .set_lut(id.as_deref(), &lut.data, lut.size)
             .await
@@ -1254,6 +1264,7 @@ impl QuickFixRenderer {
 
     /// Keeps an RGBA photo that `process_frame` renders if it gets this name as the
     /// `sourceId` and no data. Only the CPU backend does this.
+    #[wasm_bindgen(skip_typescript)]
     pub fn set_source(
         &mut self,
         id: &str,
@@ -1267,6 +1278,7 @@ impl QuickFixRenderer {
         Ok(())
     }
 
+    #[wasm_bindgen(skip_typescript)]
     pub fn remove_source(&mut self, id: &str) {
         self.renderer.set_source(id, None);
     }

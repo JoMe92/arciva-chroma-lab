@@ -1,6 +1,11 @@
 use roxmltree::Document;
 use std::str::FromStr;
 
+/// The largest size that the specification of `.cube` files allows. 65 is common.
+const MAX_SIZE: u32 = 256;
+/// Elements inside of each other. Real files have less than ten.
+const MAX_XML_DEPTH: usize = 100;
+
 /// Parses a LUT file based on extension/format hint.
 pub fn parse_lut(content: &str, ext: &str) -> Result<(Vec<f32>, u32), String> {
     match ext.to_lowercase().as_str() {
@@ -29,7 +34,8 @@ pub fn parse_cube_file(content: &str) -> Result<(Vec<f32>, u32), String> {
                 if parts.len() >= 2 {
                     if let Ok(s) = parts[1].parse::<u32>() {
                         size = s;
-                        data.reserve((size * size * size * 3) as usize);
+                        // The file can claim any size, so memory comes with the data.
+                        value_count(size)?;
                     } else {
                         return Err("Invalid size format".to_string());
                     }
@@ -96,9 +102,7 @@ fn parse_3dl_file(content: &str) -> Result<(Vec<f32>, u32), String> {
                     // However, we need to consume potential next 2 grid lines if they exist.
                     // Implementation detail: we could just read untill valid RGB triplets appear.
                     grid_points_read = true;
-
-                    // Pre-allocate
-                    data.reserve((size * size * size * 3) as usize);
+                    value_count(size)?;
                     continue;
                 } else if nums.len() == 1 {
                     // Weird.
@@ -167,6 +171,7 @@ fn parse_3dl_file(content: &str) -> Result<(Vec<f32>, u32), String> {
 }
 
 fn parse_xmp_file(content: &str) -> Result<(Vec<f32>, u32), String> {
+    check_depth(content)?;
     let doc = Document::parse(content).map_err(|e| format!("XML Parse error: {}", e))?;
 
     // Look for crs:LookTable or similar.
@@ -218,7 +223,7 @@ fn parse_xmp_file(content: &str) -> Result<(Vec<f32>, u32), String> {
                 let c = data.len();
                 // size^3 * 3 = c => size = cbrt(c/3)
                 let size = ((c as f32 / 3.0).powf(1.0 / 3.0).round()) as u32;
-                if (size * size * size * 3) as usize == c {
+                if value_count(size) == Ok(c) {
                     return validate_data_len(&data, size);
                 }
             }
@@ -264,7 +269,7 @@ fn parse_xmp_file(content: &str) -> Result<(Vec<f32>, u32), String> {
                 // Guess size
                 let c = data.len();
                 let size = ((c as f32 / 3.0).powf(1.0 / 3.0).round()) as u32;
-                if size > 0 && (size * size * size * 3) as usize == c {
+                if value_count(size) == Ok(c) {
                     return validate_data_len(&data, size);
                 }
             }
@@ -274,17 +279,74 @@ fn parse_xmp_file(content: &str) -> Result<(Vec<f32>, u32), String> {
     Err("Could not find valid LUT data in XMP".to_string())
 }
 
-fn validate_data_len(data: &[f32], size: u32) -> Result<(Vec<f32>, u32), String> {
-    let expected = (size * size * size * 3) as usize;
-    if data.len() == expected {
-        Ok((data.to_vec(), size)) // Clone needed to return ownership
-    } else {
-        Err(format!(
+/// How many numbers a LUT of this size has.
+fn value_count(size: u32) -> Result<usize, String> {
+    if !(2..=MAX_SIZE).contains(&size) {
+        return Err(format!("The size of a LUT is 2 to {MAX_SIZE}, not {size}"));
+    }
+    Ok((size * size * size * 3) as usize)
+}
+
+/// Whether `data` is a complete LUT that every step can work with.
+pub(crate) fn check_lut(data: &[f32], size: u32) -> Result<(), String> {
+    let expected = value_count(size)?;
+    if data.len() != expected {
+        return Err(format!(
             "Data length mismatch. Expected {}, got {}",
             expected,
             data.len()
-        ))
+        ));
     }
+    if !data.iter().all(|value| value.is_finite()) {
+        return Err("A LUT contains only finite numbers".to_string());
+    }
+    Ok(())
+}
+
+/// The XML parser calls itself for each level, until the stack is used up.
+fn check_depth(content: &str) -> Result<(), String> {
+    let mut depth = 0usize;
+    let mut rest = content;
+    while let Some(start) = rest.find('<') {
+        rest = &rest[start + 1..];
+        // Brackets in these parts are only text.
+        let texts = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")];
+        let end = match texts.iter().find(|(start, _)| rest.starts_with(start)) {
+            Some((start, end)) => rest[start.len()..].find(end).map(|at| at + start.len()),
+            None => tag_end(rest),
+        };
+        // The parser reports what is not complete.
+        let Some(end) = end else { break };
+        if rest.starts_with('/') {
+            depth = depth.saturating_sub(1);
+        } else if !rest.starts_with(['!', '?']) && !rest[..end].ends_with('/') {
+            depth += 1;
+        }
+        if depth > MAX_XML_DEPTH {
+            return Err("XML Parse error: too many levels".to_string());
+        }
+        rest = &rest[end..];
+    }
+    Ok(())
+}
+
+/// Where a tag ends. The values of its attributes can contain the same character.
+fn tag_end(tag: &str) -> Option<usize> {
+    let mut quote = None;
+    for (index, byte) in tag.bytes().enumerate() {
+        match (quote, byte) {
+            (None, b'>') => return Some(index),
+            (None, b'"' | b'\'') => quote = Some(byte),
+            (Some(open), _) if open == byte => quote = None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn validate_data_len(data: &[f32], size: u32) -> Result<(Vec<f32>, u32), String> {
+    check_lut(data, size)?;
+    Ok((data.to_vec(), size)) // Clone needed to return ownership
 }
 
 fn is_numeric_line(line: &str) -> bool {
