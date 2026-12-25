@@ -6,7 +6,7 @@
 //!
 //! An argument limits the run to the effect of that name.
 use quickfix_renderer::{
-    operations::{process_frame_internal, PreviewPipeline},
+    operations::{process_frame_internal, PreviewPipeline, Source},
     QuickFixAdjustments,
 };
 use std::time::Instant;
@@ -201,5 +201,52 @@ fn main() {
             .unwrap();
         let time = start.elapsed().as_micros() as f64 / 1000.0;
         println!("{:<24}{time:>8.1} ms", format!("three layers {step}"));
+    }
+
+    // Sliders of a photo that has many edits already, as in the middle of real work. The
+    // first render shows the photo, the second one is the first change.
+    for (name, changing) in [
+        ("exposure", r#""exposure":{"exposure":0.VALUE}"#),
+        ("clarity", r#""clarity":{"amount":0.VALUE}"#),
+        (
+            "vignette",
+            r#""vignette":{"amount":-0.VALUE,"midpoint":0.5,"roundness":0.2,"feather":0.5}"#,
+        ),
+        (
+            "sharpen",
+            r#""sharpen":{"amount":0.VALUE,"radius":1.0,"threshold":0.0}"#,
+        ),
+    ] {
+        let mut pipeline = PreviewPipeline::default();
+        let source = Source::new(data.clone(), width, height).unwrap();
+        let mut times = Vec::new();
+        for value in 1..9 {
+            let steps = [
+                r#""exposure":{"exposure":0.3,"contrast":1.1}"#,
+                r#""color":{"temperature":0.1,"saturation":0.1}"#,
+                r#""hsl":{"red":{"hue":0.1,"saturation":0.1,"luminance":0.0}}"#,
+                r#""clarity":{"amount":0.3}"#,
+                r#""vignette":{"amount":-0.3,"midpoint":0.5,"roundness":0.2,"feather":0.5}"#,
+                r#""sharpen":{"amount":0.4,"radius":1.0,"threshold":0.0}"#,
+            ]
+            .map(|step| {
+                let other = !step.starts_with(&changing[..changing.len().min(8)]);
+                let step = if other { step } else { changing };
+                step.replace("VALUE", &value.to_string())
+            });
+            let json = format!("{{{}}}", steps.join(","));
+            let adjustments: QuickFixAdjustments = serde_json::from_str(&json).unwrap();
+            let start = Instant::now();
+            pipeline
+                .process_source(&source, &adjustments, None)
+                .unwrap();
+            times.push(start.elapsed().as_micros() as f64 / 1000.0);
+        }
+        let fastest = times[2..].iter().copied().fold(f64::MAX, f64::min);
+        println!(
+            "{:<24}{:>8.1} ms at first, then {fastest:.1} ms",
+            format!("edited, {name}"),
+            times[0]
+        );
     }
 }

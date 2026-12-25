@@ -31,6 +31,9 @@ pub trait Renderer {
         None
     }
 
+    /// Keeps a photo that [`Renderer::render`] uses if it gets no data, or forgets it.
+    fn set_source(&mut self, _id: &str, _source: Option<crate::operations::Source>) {}
+
     /// Render a frame with the given settings and return the result as a buffer
     async fn render(
         &mut self,

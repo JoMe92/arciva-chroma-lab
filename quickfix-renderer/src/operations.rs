@@ -117,15 +117,51 @@ fn apply_geometry_steps(source: &RgbaImage, adjustments: &QuickFixAdjustments) -
     img.unwrap_or_else(|| source.clone())
 }
 
+/// A photo that stays in memory between previews, so that each of them neither has to
+/// copy it from elsewhere nor to find out whether it is still the same one.
+pub struct Source {
+    data: Vec<u8>,
+    width: u32,
+    height: u32,
+    checksum: [u64; 2],
+}
+
+impl Source {
+    pub fn new(data: Vec<u8>, width: u32, height: u32) -> Result<Self, String> {
+        check_photo(&data, width, height)?;
+        Ok(Self {
+            checksum: checksum(&data),
+            data,
+            width,
+            height,
+        })
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+}
+
+/// The pixels of a preview. The checksum is only calculated when it is needed.
+struct Pixels<'a> {
+    data: &'a [u8],
+    width: u32,
+    height: u32,
+    checksum: Option<[u64; 2]>,
+}
+
 /// Renders previews and keeps the slow first steps of the last ones.
 ///
 /// Repairing, rotating and denoising a photo and calculating masks takes far longer than
 /// most other steps, and their result stays the same while a user changes, for example,
-/// the exposure.
+/// the exposure. For the same reason, the image before the step that changed last is kept:
+/// whoever moves a slider changes the same step many times in a row.
 #[derive(Default)]
 pub struct PreviewPipeline {
     /// The most recently used image is the last one.
     kept: Vec<(StepKey, RgbaImage)>,
+    /// What was rendered last for each photo and size, the most recent one last.
+    rendered: Vec<Rendered>,
     masks: Vec<(StepKey, Vec<MaskPart>, Arc<Vec<u8>>)>,
     drawings: Drawings,
     images: Images,
@@ -140,11 +176,27 @@ struct StepKey {
     settings: String,
 }
 
+/// The steps of a preview after the first ones.
+struct Rendered {
+    first: StepKey,
+    steps: Vec<String>,
+    /// The image before the step with this index.
+    before: Option<(usize, RgbaImage)>,
+}
+
+/// The settings of the first steps that are needed, and of all of them together.
+struct FirstSteps {
+    keys: [Option<StepKey>; 3],
+    all: StepKey,
+}
+
 impl PreviewPipeline {
     /// Three steps for each of two sizes of a photo.
     const KEPT_IMAGES: usize = 6;
     /// Those of all layers for each of two sizes.
     const KEPT_MASKS: usize = 2 * MAX_LAYERS;
+    /// The draft, the full preview and the thumbnail of a photo, and one of another.
+    const KEPT_RENDERED: usize = 4;
 
     /// Keeps an image that adjustments can refer to by `name`.
     pub fn set_image(&mut self, name: &str, image: RgbaImage) {
@@ -160,6 +212,7 @@ impl PreviewPipeline {
 
     fn forget_results(&mut self) {
         self.kept.clear();
+        self.rendered.clear();
         self.masks.clear();
         self.drawings.forget_images();
     }
@@ -172,13 +225,110 @@ impl PreviewPipeline {
         adjustments: &QuickFixAdjustments,
         lut_buffer: Option<(&[f32], u32)>,
     ) -> Result<(Vec<u8>, u32, u32, Vec<u32>), String> {
-        let layers = active_layers(adjustments);
-        let (img, key) = self.first_steps(data, width, height, adjustments, !layers.is_empty())?;
-        let mut masks = Vec::with_capacity(layers.len());
-        for layer in &layers {
-            masks.push(self.mask(&img, &key, &layer.mask, (width, height), adjustments));
+        check_photo(data, width, height)?;
+        let photo = Pixels {
+            data,
+            width,
+            height,
+            checksum: None,
+        };
+        self.render(photo, adjustments, lut_buffer)
+    }
+
+    /// The same as [`Self::process`] for a photo that is kept.
+    pub fn process_source(
+        &mut self,
+        source: &Source,
+        adjustments: &QuickFixAdjustments,
+        lut_buffer: Option<(&[f32], u32)>,
+    ) -> Result<(Vec<u8>, u32, u32, Vec<u32>), String> {
+        let photo = Pixels {
+            data: &source.data,
+            width: source.width,
+            height: source.height,
+            checksum: Some(source.checksum),
+        };
+        self.render(photo, adjustments, lut_buffer)
+    }
+
+    fn render(
+        &mut self,
+        photo: Pixels,
+        adjustments: &QuickFixAdjustments,
+        lut_buffer: Option<(&[f32], u32)>,
+    ) -> Result<(Vec<u8>, u32, u32, Vec<u32>), String> {
+        let steps = Finish::new(adjustments, lut_buffer);
+        // A single step has nothing before it that is worth keeping.
+        let remembers = steps.steps.len() > 1;
+        let needed = remembers || !steps.layers.is_empty();
+        let first = first_steps(&photo, adjustments, needed);
+
+        let known = |rendered: &Rendered| remembers && rendered.first == first.all;
+        let last = self
+            .rendered
+            .iter()
+            .position(known)
+            .map(|index| self.rendered.remove(index));
+        // The first step that is not the same as last time.
+        let changed = last.as_ref().map(|last| {
+            let pairs = last.steps.iter().zip(&steps.steps);
+            pairs.take_while(|(old, new)| **old == new.key).count()
+        });
+        let mut before = last.and_then(|last| last.before);
+        if before.as_ref().map(|(index, _)| *index) > changed {
+            before = None;
         }
-        Ok(finish_frame(img, adjustments, lut_buffer, &layers, &masks))
+
+        let start = before.as_ref().map_or(0, |(index, _)| *index);
+        let mut img = match &before {
+            Some(_) => None,
+            None => Some(self.first_image(&photo, &first, adjustments)?),
+        };
+        let mut masks = vec![None; steps.layers.len()];
+        for step in &steps.steps[start..] {
+            let StepKind::Layer(index) = step.kind else {
+                continue;
+            };
+            let parts = &steps.layers[index].mask;
+            let mask = match self.known_mask(&first.all, parts) {
+                Some(mask) => mask,
+                None => {
+                    if img.is_none() {
+                        img = Some(self.first_image(&photo, &first, adjustments)?);
+                    }
+                    let img = img.as_ref().ok_or("There is no photo")?;
+                    self.new_mask(img, &first.all, parts, &photo, adjustments)
+                }
+            };
+            masks[index] = Some(mask);
+        }
+        let mut img = match &before {
+            Some((_, kept)) => kept.clone(),
+            None => img.ok_or("There is no photo")?,
+        };
+
+        let radii = Radii::new(img.width(), img.height());
+        for (index, step) in steps.steps.iter().enumerate().skip(start) {
+            if index > start && Some(index) == changed {
+                before = Some((index, img.clone()));
+            }
+            steps.apply(step.kind, &mut img, &masks, radii);
+        }
+        if remembers {
+            if self.rendered.len() == Self::KEPT_RENDERED {
+                self.rendered.remove(0);
+            }
+            self.rendered.push(Rendered {
+                first: first.all,
+                steps: steps.steps.into_iter().map(|step| step.key).collect(),
+                before,
+            });
+        }
+
+        let (width, height) = img.dimensions();
+        let raw = img.into_raw();
+        let histogram = compute_histogram(&raw);
+        Ok((raw, width, height, histogram))
     }
 
     /// How much layer `index` changes each pixel of the finished frame, from 0 to 255,
@@ -191,30 +341,44 @@ impl PreviewPipeline {
         adjustments: &QuickFixAdjustments,
         index: usize,
     ) -> Result<(Vec<u8>, u32, u32), String> {
+        check_photo(data, width, height)?;
         let layers = adjustments.layers.as_deref().unwrap_or_default();
         let layer = layers.get(index).ok_or("There is no such layer")?;
-        let (img, key) = self.first_steps(data, width, height, adjustments, true)?;
-        let mask = self.mask(&img, &key, &layer.mask, (width, height), adjustments);
+        let photo = Pixels {
+            data,
+            width,
+            height,
+            checksum: None,
+        };
+        let first = first_steps(&photo, adjustments, true);
+        let img = self.first_image(&photo, &first, adjustments)?;
+        let mask = match self.known_mask(&first.all, &layer.mask) {
+            Some(mask) => mask,
+            None => self.new_mask(&img, &first.all, &layer.mask, &photo, adjustments),
+        };
         Ok((mask.to_vec(), img.width(), img.height()))
     }
 
-    fn mask(
+    fn known_mask(&mut self, key: &StepKey, parts: &[MaskPart]) -> Option<Arc<Vec<u8>>> {
+        let known = |(kept_key, kept_parts, _): &(StepKey, Vec<MaskPart>, Arc<Vec<u8>>)| {
+            kept_key == key && kept_parts == parts
+        };
+        let index = self.masks.iter().position(known)?;
+        let entry = self.masks.remove(index);
+        let mask = entry.2.clone();
+        self.masks.push(entry);
+        Some(mask)
+    }
+
+    fn new_mask(
         &mut self,
         img: &RgbaImage,
         key: &StepKey,
         parts: &[MaskPart],
-        size: (u32, u32),
+        photo: &Pixels,
         adjustments: &QuickFixAdjustments,
     ) -> Arc<Vec<u8>> {
-        let known = |(kept_key, kept_parts, _): &(StepKey, Vec<MaskPart>, Arc<Vec<u8>>)| {
-            kept_key == key && kept_parts == parts
-        };
-        if let Some(index) = self.masks.iter().position(known) {
-            let entry = self.masks.remove(index);
-            let mask = entry.2.clone();
-            self.masks.push(entry);
-            return mask;
-        }
+        let size = (photo.width, photo.height);
         let map = SourceMap::new(size.0, size.1, adjustments);
         let mask = Mask::new(parts, size, &self.images, &mut self.drawings);
         let mask = Arc::new(mask.values(img, &map, 0, 0));
@@ -225,83 +389,46 @@ impl PreviewPipeline {
         mask
     }
 
-    /// The photo after repairs, geometry, crop and denoising. The key is only complete if
-    /// it is `needed` or one of these steps was.
-    fn first_steps(
+    /// The photo after repairs, geometry, crop and denoising.
+    fn first_image(
         &mut self,
-        data: &[u8],
-        width: u32,
-        height: u32,
+        photo: &Pixels,
+        first: &FirstSteps,
         adjustments: &QuickFixAdjustments,
-        needed: bool,
-    ) -> Result<(RgbaImage, StepKey), String> {
-        check_photo(data, width, height)?;
-        let retouch = adjustments.retouch.as_deref().unwrap_or_default();
-        let repairs = !retouch.is_empty();
-        let turns = has_geometry(adjustments);
-        let denoise = adjustments.denoise.as_ref();
-        let mut key = StepKey {
-            width,
-            height,
-            checksum: [0; 2],
-            settings: String::new(),
-        };
-        let photo = || {
-            ImageBuffer::from_raw(width, height, data.to_vec())
-                .ok_or_else(|| "Invalid buffer size".to_string())
-        };
-        if !repairs && !turns && denoise.is_none() && !needed {
-            return Ok((photo()?, key));
-        }
-
-        key.checksum = checksum(data);
-        // One key for each step that is needed.
-        let mut keys: [Option<StepKey>; 3] = [None, None, None];
-        let steps = [
-            repairs.then(|| format!("{retouch:?}")),
-            turns.then(|| {
-                format!(
-                    "{:?}{:?}{:?}",
-                    adjustments.distortion, adjustments.geometry, adjustments.crop
-                )
-            }),
-            denoise.map(|denoise| format!("{denoise:?}")),
-        ];
-        for (index, settings) in steps.into_iter().enumerate() {
-            if let Some(settings) = settings {
-                key.settings += &format!("{index}{settings}");
-                keys[index] = Some(key.clone());
-            }
-        }
+    ) -> Result<RgbaImage, String> {
         // The last step whose result is known.
         let mut img = None;
         let mut next = 0;
-        for index in (0..keys.len()).rev() {
-            if let Some(found) = keys[index].as_ref().and_then(|key| self.find(key)) {
+        for index in (0..first.keys.len()).rev() {
+            if let Some(found) = first.keys[index].as_ref().and_then(|key| self.find(key)) {
                 (img, next) = (Some(found), index + 1);
                 break;
             }
         }
         let mut img = match img {
             Some(img) => img,
-            None => photo()?,
+            None => ImageBuffer::from_raw(photo.width, photo.height, photo.data.to_vec())
+                .ok_or("Invalid buffer size")?,
         };
-        for (index, step) in keys.into_iter().enumerate().skip(next) {
+        for (index, step) in first.keys.iter().enumerate().skip(next) {
             let Some(step) = step else {
                 continue;
             };
             match index {
-                0 => crate::retouch::apply(&mut img, retouch, &self.images),
+                0 => {
+                    let retouch = adjustments.retouch.as_deref().unwrap_or_default();
+                    crate::retouch::apply(&mut img, retouch, &self.images);
+                }
                 1 => img = apply_geometry_steps(&img, adjustments),
                 _ => {
-                    if let Some(denoise) = denoise {
+                    if let Some(denoise) = &adjustments.denoise {
                         apply_denoise_in_place(&mut img, denoise);
                     }
                 }
             }
-            self.keep(step, &img);
+            self.keep(step.clone(), &img);
         }
-        Ok((img, key))
+        Ok(img)
     }
 
     fn find(&mut self, key: &StepKey) -> Option<RgbaImage> {
@@ -318,6 +445,42 @@ impl PreviewPipeline {
         }
         self.kept.push((key, img.clone()));
     }
+}
+
+/// The key of all steps is only complete if it is `needed` or there is one of them.
+fn first_steps(photo: &Pixels, adjustments: &QuickFixAdjustments, needed: bool) -> FirstSteps {
+    let retouch = adjustments.retouch.as_deref().unwrap_or_default();
+    let steps = [
+        (!retouch.is_empty()).then(|| format!("{retouch:?}")),
+        has_geometry(adjustments).then(|| {
+            format!(
+                "{:?}{:?}{:?}",
+                adjustments.distortion, adjustments.geometry, adjustments.crop
+            )
+        }),
+        adjustments
+            .denoise
+            .as_ref()
+            .map(|denoise| format!("{denoise:?}")),
+    ];
+    let mut all = StepKey {
+        width: photo.width,
+        height: photo.height,
+        checksum: photo.checksum.unwrap_or_default(),
+        settings: String::new(),
+    };
+    if photo.checksum.is_none() && (needed || steps.iter().any(Option::is_some)) {
+        all.checksum = checksum(photo.data);
+    }
+    // One key for each step that is needed.
+    let mut keys = [None, None, None];
+    for (index, settings) in steps.into_iter().enumerate() {
+        if let Some(settings) = settings {
+            all.settings += &format!("{index}{settings}");
+            keys[index] = Some(all.clone());
+        }
+    }
+    FirstSteps { keys, all }
 }
 
 /// Tells photos of the same size apart. Two independent sums make a mix-up unlikely.
@@ -347,6 +510,187 @@ fn active_layers(adjustments: &QuickFixAdjustments) -> Vec<&Layer> {
 }
 
 /// Steps 4 to 8, which a layer can have as well.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ColorStep {
+    Defringe,
+    Tone,
+    LuminanceCurve,
+    Saturation,
+    Hsl,
+    PointColors,
+    BlackWhite,
+    ColorGrading,
+    SplitToning,
+    Dehaze,
+    Clarity,
+    Texture,
+    Lut,
+}
+
+impl ColorStep {
+    /// In the order they are applied.
+    const ALL: [Self; 13] = [
+        // Fringes, as long as the colors are those of the lens
+        Self::Defringe,
+        // Negative, exposure, color, levels and curves
+        Self::Tone,
+        // Curve for the brightness alone
+        Self::LuminanceCurve,
+        Self::Saturation,
+        Self::Hsl,
+        // Single colors
+        Self::PointColors,
+        // Black and white. The steps below can tint it.
+        Self::BlackWhite,
+        // Color wheels
+        Self::ColorGrading,
+        Self::SplitToning,
+        Self::Dehaze,
+        Self::Clarity,
+        // The same for finer structures
+        Self::Texture,
+        Self::Lut,
+    ];
+
+    /// Everything this step depends on, or `None` if there is nothing to do.
+    fn settings(self, a: &QuickFixAdjustments, lut: Option<(&[f32], u32)>) -> Option<String> {
+        fn text<T: std::fmt::Debug>(settings: &Option<T>) -> Option<String> {
+            settings.as_ref().map(|settings| format!("{settings:?}"))
+        }
+        match self {
+            Self::Defringe => text(&a.defringe),
+            Self::Tone => {
+                // The saturation is a step of its own.
+                let color = a.color.as_ref();
+                let steps = [
+                    text(&a.negative),
+                    text(&a.exposure),
+                    color.map(|color| format!("{:?}{:?}", color.temperature, color.tint)),
+                    text(&a.levels),
+                    text(&a.curves),
+                ];
+                let any = steps.iter().any(Option::is_some);
+                any.then(|| steps.into_iter().flatten().collect())
+            }
+            Self::LuminanceCurve => {
+                let curves = a.curves.as_ref()?;
+                let curve = curves.luminance.as_ref()?;
+                Some(format!("{}{curve:?}", curves.intensity))
+            }
+            Self::Saturation => a.color.as_ref().and_then(|color| {
+                let changes = |value: Option<f32>| value.is_some_and(|value| value != 0.0);
+                (changes(color.saturation) || changes(color.vibrance))
+                    .then(|| format!("{:?}{:?}", color.saturation, color.vibrance))
+            }),
+            Self::Hsl => text(&a.hsl),
+            Self::PointColors => text(&a.point_colors),
+            Self::BlackWhite => text(&a.black_white.as_ref().filter(|b| b.enabled)),
+            Self::ColorGrading => text(&a.color_grading),
+            Self::SplitToning => text(&a.split_toning),
+            Self::Dehaze => text(&a.dehaze),
+            Self::Clarity => text(&a.clarity.as_ref().filter(|c| c.amount.abs() >= 1e-4)),
+            Self::Texture => text(&a.texture.as_ref().filter(|t| t.amount.abs() >= 1e-4)),
+            Self::Lut => {
+                let (settings, (data, size)) = (a.lut.as_ref()?, lut?);
+                // Another table can come under the same name.
+                let sums = checksum(bytemuck::cast_slice(data));
+                Some(format!("{settings:?}{size}{sums:?}"))
+            }
+        }
+    }
+
+    fn apply(
+        self,
+        img: &mut RgbaImage,
+        adjustments: &QuickFixAdjustments,
+        tone: Option<&ToneTables>,
+        lut_buffer: Option<(&[f32], u32)>,
+        radii: Radii,
+    ) {
+        match self {
+            Self::Defringe => {
+                if let Some(defringe) = &adjustments.defringe {
+                    colors::apply_defringe(img, defringe, radii.fringe);
+                }
+            }
+            Self::Tone => {
+                if let Some(tone) = tone {
+                    tone.apply(img);
+                }
+            }
+            Self::LuminanceCurve => {
+                if let Some((curves, curve)) = adjustments
+                    .curves
+                    .as_ref()
+                    .and_then(|curves| Some((curves, curves.luminance.as_ref()?)))
+                {
+                    let curve = generate_curve_lut(&curve.points);
+                    colors::apply_luminance_curve(img, &curve, curves.intensity);
+                }
+            }
+            Self::Saturation => {
+                if let Some(color) = &adjustments.color {
+                    apply_saturation_in_place(img, color);
+                }
+            }
+            Self::Hsl => {
+                if let Some(hsl) = &adjustments.hsl {
+                    apply_hsl_in_place(img, hsl);
+                }
+            }
+            Self::PointColors => {
+                if let Some(points) = &adjustments.point_colors {
+                    colors::apply_point_colors(img, points);
+                }
+            }
+            Self::BlackWhite => {
+                if let Some(settings) = adjustments.black_white.as_ref().filter(|b| b.enabled) {
+                    colors::apply_black_white(img, settings);
+                }
+            }
+            Self::ColorGrading => {
+                if let Some(grading) = &adjustments.color_grading {
+                    colors::apply_color_grading(img, grading);
+                }
+            }
+            Self::SplitToning => {
+                if let Some(split_toning) = &adjustments.split_toning {
+                    apply_split_toning_in_place(img, split_toning);
+                }
+            }
+            Self::Dehaze => {
+                if let Some(dehaze) = &adjustments.dehaze {
+                    apply_dehaze_in_place(img, dehaze);
+                }
+            }
+            Self::Clarity => {
+                if let Some(clarity) = adjustments
+                    .clarity
+                    .as_ref()
+                    .filter(|c| c.amount.abs() >= 1e-4)
+                {
+                    apply_local_contrast::<false>(img, clarity.amount, radii.clarity);
+                }
+            }
+            Self::Texture => {
+                if let Some(texture) = adjustments
+                    .texture
+                    .as_ref()
+                    .filter(|t| t.amount.abs() >= 1e-4)
+                {
+                    let amount = clamp(texture.amount, -1.0, 1.0);
+                    apply_local_contrast::<true>(img, amount, radii.texture);
+                }
+            }
+            Self::Lut => {
+                if let (Some(settings), Some((data, size))) = (&adjustments.lut, lut_buffer) {
+                    apply_lut_in_place(img, data, size, settings);
+                }
+            }
+        }
+    }
+}
+
 fn apply_colors(
     img: &mut RgbaImage,
     adjustments: &QuickFixAdjustments,
@@ -354,71 +698,8 @@ fn apply_colors(
     lut_buffer: Option<(&[f32], u32)>,
     radii: Radii,
 ) {
-    // 3.5 Fringes, as long as the colors are those of the lens
-    if let Some(defringe) = &adjustments.defringe {
-        colors::apply_defringe(img, defringe, radii.fringe);
-    }
-    // 4. - 6. Negative, exposure, color, levels and curves
-    if let Some(tone) = tone {
-        tone.apply(img);
-    }
-    // 6.2 Curve for the brightness alone
-    if let Some((curves, curve)) = adjustments
-        .curves
-        .as_ref()
-        .and_then(|curves| Some((curves, curves.luminance.as_ref()?)))
-    {
-        let curve = generate_curve_lut(&curve.points);
-        colors::apply_luminance_curve(img, &curve, curves.intensity);
-    }
-    // 6.5 Saturation
-    if let Some(color) = &adjustments.color {
-        apply_saturation_in_place(img, color);
-    }
-    // 7. HSL
-    if let Some(hsl) = &adjustments.hsl {
-        apply_hsl_in_place(img, hsl);
-    }
-    // 7.2 Single colors
-    if let Some(points) = &adjustments.point_colors {
-        colors::apply_point_colors(img, points);
-    }
-    // 7.3 Black and white. The steps below can tint it.
-    if let Some(black_white) = adjustments.black_white.as_ref().filter(|b| b.enabled) {
-        colors::apply_black_white(img, black_white);
-    }
-    // 7.4 Color wheels
-    if let Some(grading) = &adjustments.color_grading {
-        colors::apply_color_grading(img, grading);
-    }
-    // 7.5 Split Toning
-    if let Some(st) = &adjustments.split_toning {
-        apply_split_toning_in_place(img, st);
-    }
-    // 7.6 Dehaze
-    if let Some(dehaze) = &adjustments.dehaze {
-        apply_dehaze_in_place(img, dehaze);
-    }
-    // 7.7 Clarity
-    if let Some(clarity) = adjustments
-        .clarity
-        .as_ref()
-        .filter(|c| c.amount.abs() >= 1e-4)
-    {
-        apply_local_contrast::<false>(img, clarity.amount, radii.clarity);
-    }
-    // 7.8 Texture, the same for finer structures
-    if let Some(texture) = adjustments
-        .texture
-        .as_ref()
-        .filter(|t| t.amount.abs() >= 1e-4)
-    {
-        let amount = clamp(texture.amount, -1.0, 1.0);
-        apply_local_contrast::<true>(img, amount, radii.texture);
-    }
-    // 8. LUT
-    if let (Some(lut_settings), Some((lut_data, lut_size))) = (&adjustments.lut, lut_buffer) {
-        apply_lut_in_place(img, lut_data, lut_size, lut_settings);
+    for step in ColorStep::ALL {
+        step.apply(img, adjustments, tone, lut_buffer, radii);
     }
 }
 
@@ -464,42 +745,97 @@ impl ReadyLayer {
     }
 }
 
-/// Steps 4 to 9, which run for every change.
-fn finish_frame(
-    mut img: RgbaImage,
-    adjustments: &QuickFixAdjustments,
-    lut_buffer: Option<(&[f32], u32)>,
-    layers: &[&Layer],
-    masks: &[Arc<Vec<u8>>],
-) -> (Vec<u8>, u32, u32, Vec<u32>) {
-    let (w, h) = img.dimensions();
-    let radii = Radii::new(w, h);
-    let tone = ToneTables::new(adjustments);
-    apply_colors(&mut img, adjustments, tone.as_ref(), lut_buffer, radii);
+#[derive(Debug, Clone, Copy)]
+enum StepKind {
+    Color(ColorStep),
+    Layer(usize),
+    Vignette,
+    Sharpen,
+    Grain,
+}
 
-    // 8.2 Layers
-    for (layer, mask) in layers.iter().zip(masks) {
-        ReadyLayer::new(layer).apply(&mut img, mask, radii);
+struct Step {
+    kind: StepKind,
+    /// The kind with everything the step depends on besides the image.
+    key: String,
+}
+
+/// Steps 4 to 9 of a preview, without those that have nothing to do.
+struct Finish<'a> {
+    adjustments: &'a QuickFixAdjustments,
+    lut_buffer: Option<(&'a [f32], u32)>,
+    tone: Option<ToneTables>,
+    layers: Vec<&'a Layer>,
+    steps: Vec<Step>,
+}
+
+impl<'a> Finish<'a> {
+    fn new(adjustments: &'a QuickFixAdjustments, lut_buffer: Option<(&'a [f32], u32)>) -> Self {
+        let layers = active_layers(adjustments);
+        let mut found = Vec::new();
+        for step in ColorStep::ALL {
+            found.push((
+                StepKind::Color(step),
+                step.settings(adjustments, lut_buffer),
+            ));
+        }
+        for (index, layer) in layers.iter().enumerate() {
+            found.push((StepKind::Layer(index), Some(format!("{layer:?}"))));
+        }
+        let vignette = adjustments.vignette.as_ref().map(|v| format!("{v:?}"));
+        let sharpen = adjustments.sharpen.as_ref().map(|s| format!("{s:?}"));
+        let grain = adjustments.grain.as_ref().map(|g| format!("{g:?}"));
+        found.push((StepKind::Vignette, vignette));
+        found.push((StepKind::Sharpen, sharpen));
+        found.push((StepKind::Grain, grain));
+        let steps = found.into_iter().filter_map(|(kind, settings)| {
+            let key = format!("{kind:?}{}", settings?);
+            Some(Step { kind, key })
+        });
+        Self {
+            adjustments,
+            lut_buffer,
+            tone: ToneTables::new(adjustments),
+            layers,
+            steps: steps.collect(),
+        }
     }
 
-    // 8.5 Vignette
-    if let Some(vignette) = &adjustments.vignette {
-        apply_vignette_in_place(&mut img, vignette, 0, 0, w, h);
+    fn apply(
+        &self,
+        step: StepKind,
+        img: &mut RgbaImage,
+        masks: &[Option<Arc<Vec<u8>>>],
+        radii: Radii,
+    ) {
+        let (width, height) = img.dimensions();
+        match step {
+            StepKind::Color(step) => {
+                let tone = self.tone.as_ref();
+                step.apply(img, self.adjustments, tone, self.lut_buffer, radii);
+            }
+            StepKind::Layer(index) => {
+                if let Some(mask) = &masks[index] {
+                    ReadyLayer::new(self.layers[index]).apply(img, mask, radii);
+                }
+            }
+            StepKind::Vignette => {
+                if let Some(vignette) = &self.adjustments.vignette {
+                    apply_vignette_in_place(img, vignette, 0, 0, width, height);
+                }
+            }
+            StepKind::Sharpen => {
+                if let Some(sharpen) = &self.adjustments.sharpen {
+                    apply_sharpen_in_place(img, sharpen);
+                }
+            }
+            StepKind::Grain => {
+                if let Some(grain) = &self.adjustments.grain {
+                    apply_grain_in_place(img, grain, 0, 0);
+                }
+            }
+        }
     }
-
-    // 8.6 Sharpen
-    if let Some(sharpen) = &adjustments.sharpen {
-        apply_sharpen_in_place(&mut img, sharpen);
-    }
-
-    // 9. Grain
-    if let Some(grain) = &adjustments.grain {
-        apply_grain_in_place(&mut img, grain, 0, 0);
-    }
-
-    let raw = img.into_raw();
-    let histogram = compute_histogram(&raw);
-    (raw, w, h, histogram)
 }
 
 /// Pixels. The memory and time for sharpening grow with the radius, and it comes from
@@ -3251,6 +3587,148 @@ mod tests {
             assert_eq!(kept, plain);
         }
         assert_eq!(pipeline.masks.len(), 2);
+    }
+
+    /// Every step at least once, changed in the ways a user does it: the same slider several
+    /// times, another before or after it, steps that come and go, and an undo.
+    #[test]
+    fn remembered_steps_do_not_change_the_result() {
+        let (width, height) = (96, 64);
+        let photos = [gradient(width, height), {
+            let mut other = gradient(width, height);
+            other[1000] ^= 1;
+            other
+        }];
+        let sources = photos
+            .clone()
+            .map(|data| Source::new(data, width, height).unwrap());
+        let settings: &[(&str, &[&str])] = &[
+            ("exposure", &[r#"{"exposure":0.3}"#, r#"{"exposure":-0.4}"#]),
+            (
+                "color",
+                &[
+                    r#"{"temperature":0.2}"#,
+                    r#"{"saturation":0.4}"#,
+                    r#"{"temperature":0.2,"saturation":0.4,"vibrance":0.1}"#,
+                ],
+            ),
+            (
+                "curves",
+                &[
+                    r#"{"intensity":1.0,"luminance":{"points":[{"x":0,"y":0.1},{"x":1,"y":1}]}}"#,
+                    r#"{"intensity":0.5,"red":{"points":[{"x":0,"y":0.1},{"x":1,"y":1}]}}"#,
+                ],
+            ),
+            (
+                "hsl",
+                &[r#"{"red":{"hue":0.2,"saturation":0.1,"luminance":0.0}}"#],
+            ),
+            ("blackWhite", &[r#"{"red":0.4}"#, r#"{"enabled":false}"#]),
+            (
+                "pointColors",
+                &[r#"[{"hue":25.0,"saturation":0.5,"luminance":0.6,"hueShift":0.3}]"#],
+            ),
+            (
+                "colorGrading",
+                &[r#"{"shadows":{"hue":220.0,"saturation":0.4}}"#],
+            ),
+            (
+                "splitToning",
+                &[
+                    r#"{"shadowHue":220,"shadowSat":0.4,"highlightHue":40,"highlightSat":0.3,"balance":0.1}"#,
+                ],
+            ),
+            ("defringe", &[r#"{"purple":0.8,"green":0.5}"#]),
+            ("dehaze", &[r#"{"amount":0.5}"#, r#"{"amount":0.2}"#]),
+            ("clarity", &[r#"{"amount":0.5}"#, r#"{"amount":0.00001}"#]),
+            ("texture", &[r#"{"amount":-0.5}"#]),
+            ("lut", &[r#"{"intensity":0.7}"#, r#"{"intensity":0.3}"#]),
+            ("denoise", &[r#"{"luminance":0.5,"color":0.2}"#]),
+            ("crop", &[r#"{"rotation":4.0}"#, r#"{"aspectRatio":1.0}"#]),
+            (
+                "layers",
+                &[
+                    r#"[{"adjustments":{"exposure":{"exposure":-0.7}},"mask":[{"type":"luma","min":0.5,"max":1,"feather":0.1}]}]"#,
+                    r#"[{"adjustments":{"exposure":{"exposure":-0.7}},"mask":[{"type":"luma","min":0.5,"max":1,"feather":0.1}]},
+                        {"opacity":0.5,"adjustments":{"color":{"saturation":-1.0}},"mask":[{"type":"linear","from":[0.5,0.1],"to":[0.5,0.6]}]}]"#,
+                    r#"[{"adjustments":{"exposure":{"exposure":-0.7}},"mask":[{"type":"luma","min":0.5,"max":1,"feather":0.1}]},
+                        {"opacity":0.9,"adjustments":{"color":{"saturation":-1.0}},"mask":[{"type":"linear","from":[0.5,0.3],"to":[0.5,0.6]}]}]"#,
+                ],
+            ),
+            (
+                "vignette",
+                &[r#"{"amount":-0.5,"midpoint":0.5,"roundness":0.2,"feather":0.5}"#],
+            ),
+            (
+                "sharpen",
+                &[r#"{"amount":0.5,"radius":1.0,"threshold":0.0}"#],
+            ),
+            (
+                "grain",
+                &[
+                    r#"{"amount":0.5,"size":"medium","seed":7}"#,
+                    r#"{"amount":0.2,"size":"fine"}"#,
+                ],
+            ),
+        ];
+        let luts: [Vec<f32>; 2] = [0.5f32, 0.9].map(|gain| {
+            (0..8)
+                .flat_map(|i| [i & 1, i >> 1 & 1, i >> 2].map(|value| value as f32 * gain))
+                .collect()
+        });
+
+        let mut pipeline = PreviewPipeline::default();
+        let mut chosen = std::collections::BTreeMap::new();
+        let mut previous = chosen.clone();
+        let mut state = 7u32;
+        let mut random = |limit: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as usize % limit
+        };
+        let (mut name, mut values) = settings[0];
+        let mut reused = 0;
+        for _ in 0..400 {
+            if random(3) == 0 {
+                (name, values) = settings[random(settings.len())];
+            }
+            match random(8) {
+                0 => {
+                    chosen.remove(name);
+                }
+                1 => std::mem::swap(&mut chosen, &mut previous),
+                _ => {
+                    previous = chosen.clone();
+                    chosen.insert(name, values[random(values.len())]);
+                }
+            }
+            let parts: Vec<String> = chosen
+                .iter()
+                .map(|(name, value)| format!(r#""{name}":{value}"#))
+                .collect();
+            let json = format!("{{{}}}", parts.join(","));
+            let adjustments: QuickFixAdjustments = serde_json::from_str(&json).unwrap();
+            let photo = usize::from(random(6) == 0);
+            let lut = Some((luts[usize::from(random(9) == 0)].as_slice(), 2));
+            let plain =
+                process_frame_internal(&photos[photo], width, height, &adjustments, lut).unwrap();
+            let kept = if random(2) == 0 {
+                pipeline.process_source(&sources[photo], &adjustments, lut)
+            } else {
+                pipeline.process(&photos[photo], width, height, &adjustments, lut)
+            };
+            assert_eq!(kept.unwrap(), plain, "{json}");
+            let last = pipeline.rendered.last();
+            reused += usize::from(last.is_some_and(|last| last.before.is_some()));
+            assert!(pipeline.rendered.len() <= PreviewPipeline::KEPT_RENDERED);
+        }
+        // Otherwise the test would say nothing.
+        assert!(reused > 100, "{reused}");
+    }
+
+    #[test]
+    fn a_source_has_to_have_the_size_it_names() {
+        assert!(Source::new(vec![0; 16], 2, 2).is_ok());
+        assert!(Source::new(vec![0; 16], 2, 3).is_err());
     }
 
     #[test]
