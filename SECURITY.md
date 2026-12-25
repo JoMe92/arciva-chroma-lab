@@ -12,7 +12,7 @@ Edits, LUT files and images can come from strangers. They may lead to an error o
 
 - **Photos:** width and height have to fit the data, and are not 0.
 - **LUT files:** sizes from 2 to 256 and only finite numbers. Memory is used for data that is there, not for the size that a file claims. XML has at most 100 levels.
-- **Edits:** values that are no numbers are ignored or replaced. The radius for sharpening is at most 20 pixels.
+- **Edits:** values that are no numbers are ignored or replaced. The radius for sharpening is at most 100 pixels.
 
 `quickfix-renderer/tests/hostile_input.rs` checks this. Whoever adds a setting adds it there too, if its value decides about memory or time.
 
