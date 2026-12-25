@@ -71,6 +71,23 @@ pub fn compute_histogram(data: &[u8]) -> Vec<u32> {
     histogram
 }
 
+/// Whether `data` holds an RGBA photo of this size. Every entrance asks this first, since
+/// no step expects a photo without pixels.
+fn check_photo(data: &[u8], width: u32, height: u32) -> Result<(), String> {
+    // Positions are calculated as `i32`. On WebAssembly, the product can exceed `usize`.
+    let side = |value: u32| i32::try_from(value).ok().filter(|value| *value > 0);
+    let bytes = side(width).zip(side(height)).and_then(|_| {
+        (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)
+    });
+    if bytes == Some(data.len()) {
+        Ok(())
+    } else {
+        Err("Invalid buffer size".to_string())
+    }
+}
+
 pub fn process_frame_internal(
     data: &[u8],
     width: u32,
@@ -218,9 +235,7 @@ impl PreviewPipeline {
         adjustments: &QuickFixAdjustments,
         needed: bool,
     ) -> Result<(RgbaImage, StepKey), String> {
-        if data.len() != width as usize * height as usize * 4 {
-            return Err("Invalid buffer size".to_string());
-        }
+        check_photo(data, width, height)?;
         let retouch = adjustments.retouch.as_deref().unwrap_or_default();
         let repairs = !retouch.is_empty();
         let turns = has_geometry(adjustments);
@@ -487,6 +502,16 @@ fn finish_frame(
     (raw, w, h, histogram)
 }
 
+/// Pixels. The memory and time for sharpening grow with the radius, and it comes from
+/// files and requests that anybody can write.
+const MAX_SHARPEN_RADIUS: f32 = 100.0;
+
+/// Also a usable one instead of a value that is no number, which `clamp` would keep.
+#[allow(clippy::manual_clamp)]
+fn sharpen_radius(sharpen: &SharpenSettings) -> f32 {
+    sharpen.radius.max(0.1).min(MAX_SHARPEN_RADIUS)
+}
+
 /// Reach of the Gaussian kernel used by `image::imageops::blur`.
 fn sharpen_reach(sharpen: &SharpenSettings) -> i32 {
     let edges = if sharpen.masking > 0.0 {
@@ -494,7 +519,7 @@ fn sharpen_reach(sharpen: &SharpenSettings) -> i32 {
     } else {
         0
     };
-    ((sharpen.radius.max(0.1) * 2.0).ceil() as i32 + 1).max(edges)
+    ((sharpen_radius(sharpen) * 2.0).ceil() as i32 + 1).max(edges)
 }
 
 /// Pixels around a tile that the steps of [`apply_colors`] and the sharpening look at.
@@ -514,6 +539,10 @@ fn reach(adjustments: &QuickFixAdjustments, radii: Radii) -> i32 {
     }
     reach
 }
+
+/// For the finished tiles of a batch.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_TILE_BYTES: usize = 512 * 1024 * 1024;
 
 pub fn final_render_tiled(
     data: &[u8],
@@ -543,6 +572,7 @@ pub fn final_render_with_images(
     lut_buffer: Option<(&[f32], u32)>,
     images: &Images,
 ) -> Result<(Vec<u8>, u32, u32), String> {
+    check_photo(data, source_width, source_height)?;
     // Only cropping changes the size; rotation, geometry and distortion keep it.
     let (crop_x, crop_y, final_w, final_h) = match &adjustments.crop {
         Some(crop) => crop_region(source_width, source_height, crop),
@@ -704,8 +734,10 @@ pub fn final_render_with_images(
     #[cfg(not(target_arch = "wasm32"))]
     {
         use rayon::prelude::*;
-        // Batches bound the memory held by finished tiles.
-        for batch in origins.chunks(rayon::current_num_threads() * 4) {
+        // Batches bound the memory held by finished tiles, which many layers make large.
+        let tile_side = tile_size as usize + 2 * padding as usize;
+        let tiles_at_once = (MAX_TILE_BYTES / (tile_side * tile_side * 4)).max(1);
+        for batch in origins.chunks(tiles_at_once.min(rayon::current_num_threads() * 4)) {
             let tiles: Vec<RgbaImage> = batch.par_iter().map(|&(x, y)| render_tile(x, y)).collect();
             for (&origin, tile) in batch.iter().zip(&tiles) {
                 copy_tile(origin, tile);
@@ -872,6 +904,9 @@ fn apply_geometry(img: &RgbaImage, settings: &GeometrySettings) -> RgbaImage {
 
 /// The part of a `width` x `height` frame that a crop keeps, as (x, y, width, height).
 pub fn crop_region(width: u32, height: u32, crop: &CropSettings) -> (u32, u32, u32, u32) {
+    if width == 0 || height == 0 {
+        return (0, 0, width, height);
+    }
     let (w, h) = (width as f32, height as f32);
     if let Some(rect) = &crop.rect {
         let x = clamp(rect.x, 0.0, 1.0);
@@ -1647,9 +1682,13 @@ pub fn generate_curve_lut(points: &[crate::CurvePoint]) -> Vec<f32> {
         return (0..256).map(|i| i as f32 / 255.0).collect();
     }
 
-    // Sort points by X
+    // Sort points by X. JavaScript can pass values that are no numbers.
     let mut sorted_points = points.to_vec();
-    sorted_points.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
+    sorted_points.retain(|point| point.x.is_finite() && point.y.is_finite());
+    sorted_points.sort_by(|a, b| a.x.total_cmp(&b.x));
+    if sorted_points.is_empty() {
+        return (0..256).map(|i| i as f32 / 255.0).collect();
+    }
 
     // Ensure we have 0 and 1
     if sorted_points[0].x > 0.0 {
@@ -1972,7 +2011,7 @@ pub(crate) fn apply_sharpen_in_place(img: &mut RgbaImage, settings: &SharpenSett
     }
 
     let (width, height) = (img.width() as usize, img.height() as usize);
-    let sigma = settings.radius.max(0.1);
+    let sigma = sharpen_radius(settings);
     let rows = gaussian_windows(sigma, height);
     let columns = gaussian_windows(sigma, width);
     // Columns whose window is complete share one set of weights.

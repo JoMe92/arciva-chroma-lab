@@ -923,6 +923,9 @@ impl MaskResult {
 }
 
 fn rgba_image(data: &[u8], width: u32, height: u32) -> Result<image::RgbaImage, String> {
+    if width == 0 || height == 0 {
+        return Err("Invalid buffer size".to_string());
+    }
     image::RgbaImage::from_raw(width, height, data.to_vec())
         .ok_or_else(|| "Invalid buffer size".to_string())
 }
@@ -1222,6 +1225,7 @@ impl QuickFixRenderer {
         // lut is expected to be { data: Float32Array, size: number }
         // We can deserialize it into LutResult struct
         let lut: LutResult = serde_wasm_bindgen::from_value(lut)?;
+        lut_parser::check_lut(&lut.data, lut.size)?;
         self.renderer
             .set_lut(id.as_deref(), &lut.data, lut.size)
             .await
