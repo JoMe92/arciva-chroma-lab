@@ -4,26 +4,22 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
-      day: "first-day-of-month"
     open-pull-requests-limit: 10
     
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
       interval: "monthly"
-      day: "first-day-of-month"
     open-pull-requests-limit: 10
     
   - package-ecosystem: "npm"
     directory: "/examples/minimal-viewer"
     schedule:
       interval: "monthly"
-      day: "first-day-of-month"
     open-pull-requests-limit: 5
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "monthly"
-      day: "first-day-of-month"
     open-pull-requests-limit: 10
