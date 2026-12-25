@@ -52,7 +52,7 @@ await client.setImage(imageBuffer, width, height);
 
 ### 2. Render Loop
 
-Call `render()` whenever adjustments change. The client handles request correlation and cancellation.
+Call `render()` whenever adjustments change. The client matches answers to requests. The worker answers every request, so [send only the latest settings](web-worker-architecture.md#requests-that-are-outdated).
 
 ```typescript
 const settings = {
