@@ -1581,12 +1581,7 @@ mod tests {
     #[test]
     fn test_cpu_renderer_lut_caching() {
         // Instantiate CpuRenderer directly
-        let mut renderer = CpuRenderer {
-            luts: std::collections::HashMap::new(),
-            active_lut: None,
-            pipeline: Default::default(),
-            sources: Default::default(),
-        };
+        let mut renderer = CpuRenderer::default();
 
         // LUT A: Red tint (R=1.0, G=0.0, B=0.0)
         let mut lut_a = Vec::with_capacity(8 * 3);
@@ -1606,8 +1601,8 @@ mod tests {
             renderer.set_lut(Some("lut_b"), &lut_b, 2).await.unwrap();
         });
 
-        assert_eq!(renderer.luts.len(), 2);
-        assert_eq!(renderer.active_lut, Some("lut_b".to_string()));
+        assert_eq!(renderer.luts.tables.len(), 2);
+        assert_eq!(renderer.luts.last, Some("lut_b".to_string()));
 
         // 2. Prepare test image (Medium Gray)
         let input_data = vec![128, 128, 128, 255];

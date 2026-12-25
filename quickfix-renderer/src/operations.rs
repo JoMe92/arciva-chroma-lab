@@ -1110,18 +1110,8 @@ pub fn final_render_with_images(
             layer.apply(&mut tile_buffer, mask, radii);
         }
 
-        // Vignette needs Global coords: (pad_x, pad_y) are the global coords of the top-left of this tile.
+        // By its place in the whole photo, which starts left of it and above for some.
         if let Some(vignette) = &adjustments.vignette {
-            // Ensure we handle negative pad_x correctly?
-            // apply_vignette expects u32.
-            // We shouldn't actually start with negative pad_x in the buffer if we clamped?
-            // No, we loop tx 0..pad_w.
-            // pad_x can be negative (e.g. -128).
-            // So global_x = -128 + tx.
-            // apply_vignette_in_place takes (u32, u32).
-            // We should probably modify apply_vignette to take i32 offsets?
-            // Or just clamp inside?
-            // Actually, if we pass pad_x as i32, we can do the math inside.
             apply_vignette_in_place(&mut tile_buffer, vignette, pad_x, pad_y, final_w, final_h);
         }
 
