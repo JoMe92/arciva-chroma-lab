@@ -1,5 +1,5 @@
-import { InitOptions, MaskImage, WorkerMessage, WorkerResponse } from './protocol';
-import { Position, QuickFixAdjustments, Stroke } from '../pkg/quickfix_renderer';
+import type { InitOptions, MaskImage, WorkerMessage, WorkerResponse } from './protocol';
+import type { Position, QuickFixAdjustments, Stroke } from '../pkg/quickfix_renderer';
 
 /**
  * Client-side wrapper for the Quick Fix Web Worker.
@@ -9,6 +9,9 @@ export class QuickFixClient {
     private worker: Worker;
     private nextRequestId = 1;
     private pendingRequests = new Map<number, { resolve: (value: any) => void, reject: (reason: any) => void }>();
+
+    /** Why the worker cannot answer any more. */
+    private failure: Error | null = null;
 
     private initResolver: ((value: void | PromiseLike<void>) => void) | null = null;
     private initRejecter: ((reason?: any) => void) | null = null;
@@ -24,6 +27,35 @@ export class QuickFixClient {
             this.worker = new Worker(workerOrUrl, { type: 'module' });
         }
         this.worker.onmessage = this.handleMessage.bind(this);
+        // The script could not be loaded, or the renderer crashed. A crash within an
+        // asynchronous function of WebAssembly has no other way to get here.
+        this.worker.onerror = event => {
+            event.preventDefault?.();
+            this.fail(new Error(event.message || 'The worker could not be started'));
+        };
+        this.worker.onmessageerror = () => this.fail(new Error('A message could not be read'));
+    }
+
+    /** False once the worker has crashed. It never answers again, so use a new client. */
+    get isAlive(): boolean {
+        return this.failure === null;
+    }
+
+    private fail(error: Error) {
+        this.failure ??= error;
+        this.initRejecter?.(error);
+        this.initResolver = null;
+        this.initRejecter = null;
+        this.pendingRequests.forEach(request => request.reject(error));
+        this.pendingRequests.clear();
+    }
+
+    /** The answer to a message that is about to be sent. */
+    private answer<T>(requestId: number): Promise<T> {
+        if (this.failure) return Promise.reject(this.failure);
+        return new Promise((resolve, reject) => {
+            this.pendingRequests.set(requestId, { resolve, reject });
+        });
     }
 
     private handleMessage(event: MessageEvent<WorkerResponse>) {
@@ -56,6 +88,9 @@ export class QuickFixClient {
                 this.pendingRequests.get(msg.payload.requestId)?.resolve(msg.payload.value);
                 this.pendingRequests.delete(msg.payload.requestId);
                 break;
+            case 'CRASHED':
+                this.fail(new Error(msg.payload.error));
+                break;
             case 'ERROR':
                 const { requestId: errReqId, error } = msg.payload;
                 if (errReqId && this.pendingRequests.has(errReqId)) {
@@ -77,6 +112,7 @@ export class QuickFixClient {
      * @param options - Configuration options for the renderer.
      */
     async init(options: InitOptions = {}): Promise<void> {
+        if (this.failure) throw this.failure;
         return new Promise((resolve, reject) => {
             this.initResolver = resolve;
             this.initRejecter = reject;
@@ -136,26 +172,11 @@ export class QuickFixClient {
         adjustments: QuickFixAdjustments,
         sourceId?: string
     ): Promise<{ imageBitmap: ImageBitmap | ArrayBuffer, width: number, height: number, timing: number }> {
-        const requestId = this.nextRequestId++;
-
-        return new Promise((resolve, reject) => {
-            this.pendingRequests.set(requestId, { resolve, reject });
-
-            // Transfer buffer if it's an ArrayBuffer
-            const transfer: Transferable[] = [];
-            if (imageData instanceof ArrayBuffer) {
-                transfer.push(imageData);
-            }
-            // If ImageBitmap, it's also transferable
-            if (imageData instanceof ImageBitmap) {
-                transfer.push(imageData);
-            }
-
-            this.worker.postMessage({
-                type: 'RENDER',
-                payload: { requestId, imageData: imageData || undefined, width, height, adjustments, sourceId }
-            } as WorkerMessage, transfer);
-        });
+        return this.request(
+            'RENDER',
+            { imageData: imageData || undefined, width, height, adjustments, sourceId },
+            imageData ? [imageData] : []
+        );
     }
 
     /**
@@ -172,24 +193,11 @@ export class QuickFixClient {
         height: number,
         adjustments: QuickFixAdjustments
     ): Promise<{ data: Uint8Array, width: number, height: number }> {
-        const requestId = this.nextRequestId++;
-
-        return new Promise((resolve, reject) => {
-            this.pendingRequests.set(requestId, { resolve, reject });
-
-            const transfer: Transferable[] = [];
-            if (imageData instanceof ArrayBuffer) {
-                transfer.push(imageData);
-            }
-            if (imageData instanceof ImageBitmap) {
-                transfer.push(imageData);
-            }
-
-            this.worker.postMessage({
-                type: 'FINAL_RENDER',
-                payload: { requestId, imageData: imageData || undefined, width, height, adjustments }
-            } as WorkerMessage, transfer);
-        });
+        return this.request(
+            'FINAL_RENDER',
+            { imageData: imageData || undefined, width, height, adjustments },
+            imageData ? [imageData] : []
+        );
     }
 
     /**
@@ -230,10 +238,11 @@ export class QuickFixClient {
 
     private request<T>(type: WorkerMessage['type'], payload: object, transfer: Transferable[] = []): Promise<T> {
         const requestId = this.nextRequestId++;
-        return new Promise((resolve, reject) => {
-            this.pendingRequests.set(requestId, { resolve, reject });
+        const answer = this.answer<T>(requestId);
+        if (this.isAlive) {
             this.worker.postMessage({ type, payload: { ...payload, requestId } } as WorkerMessage, transfer);
-        });
+        }
+        return answer;
     }
 
     /**
@@ -242,7 +251,6 @@ export class QuickFixClient {
     dispose() {
         this.worker.postMessage({ type: 'DISPOSE' } as WorkerMessage);
         this.worker.terminate();
-        this.pendingRequests.forEach(p => p.reject(new Error("Client disposed")));
-        this.pendingRequests.clear();
+        this.fail(new Error('Client disposed'));
     }
 }
