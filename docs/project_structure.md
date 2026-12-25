@@ -11,6 +11,7 @@ This repository is a **hybrid workspace** combining a Rust crate (library) and a
 ├── quickfix-renderer/       # 🦀 The Rust Source Code (The "Backend" logic)
 │   ├── Cargo.toml           # Dependency manager (like package.json)
 │   ├── src/                 # Rust source files
+│   ├── color-profiles/      # Color charts, calibrations, film profiles and lookup tables
 │   └── pkg/                 # 📦 Generated WASM package (Output)
 ├── examples/
 │   └── minimal-viewer/      # ⚛️ React App that uses the WASM package
