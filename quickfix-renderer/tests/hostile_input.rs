@@ -91,14 +91,11 @@ fn photos_without_pixels_are_refused() {
 
 #[test]
 fn a_radius_cannot_ask_for_any_amount_of_memory() {
-    for radius in ["1e4", "1e9", "1e38"] {
-        let json = format!(
-            r#"{{"sharpen": {{"amount": 1, "radius": {radius}, "threshold": 0}},
-                "layers": [{{"adjustments":
-                    {{"sharpen": {{"amount": 1, "radius": {radius}, "threshold": 0}}}}}}]}}"#
-        );
-        render_both(40, 30, &adjustments(&json));
-    }
+    // Both in one photo, as even the largest radius that is allowed takes a while.
+    let json = r#"{"sharpen": {"amount": 1, "radius": 1e9, "threshold": 0},
+        "layers": [{"adjustments":
+            {"sharpen": {"amount": 1, "radius": 1e38, "threshold": 0}}}]}"#;
+    render_both(40, 30, &adjustments(json));
 }
 
 #[test]

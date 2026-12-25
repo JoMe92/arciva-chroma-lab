@@ -504,7 +504,7 @@ fn finish_frame(
 
 /// Pixels. The memory and time for sharpening grow with the radius, and it comes from
 /// files and requests that anybody can write.
-const MAX_SHARPEN_RADIUS: f32 = 100.0;
+const MAX_SHARPEN_RADIUS: f32 = 40.0;
 
 /// Also a usable one instead of a value that is no number, which `clamp` would keep.
 #[allow(clippy::manual_clamp)]
