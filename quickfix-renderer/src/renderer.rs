@@ -31,6 +31,11 @@ pub trait Renderer {
         None
     }
 
+    /// The table that these settings use, if the backend keeps them for exports.
+    fn lut(&self, _settings: &QuickFixAdjustments) -> Option<(&[f32], u32)> {
+        None
+    }
+
     /// Keeps a photo that [`Renderer::render`] uses if it gets no data, or forgets it.
     fn set_source(&mut self, _id: &str, _source: Option<crate::operations::Source>) {}
 

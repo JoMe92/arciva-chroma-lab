@@ -254,7 +254,7 @@ pub(crate) fn draw(
 }
 
 /// A gray image of the whole photo.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Drawing {
     width: u32,
     height: u32,
@@ -363,6 +363,9 @@ fn box_blur(values: &[u8], width: usize, height: usize, radius: usize) -> Vec<u8
 #[derive(Default)]
 pub(crate) struct Drawings {
     kept: Vec<(MaskShape, (u32, u32), Arc<Drawing>)>,
+    /// All strokes of a brush but the last one, which grows with every step of the
+    /// pointer. Only one stroke is painted at a time.
+    below: Option<(Vec<Stroke>, (u32, u32), Drawing)>,
 }
 
 impl Drawings {
@@ -391,26 +394,7 @@ impl Drawings {
             return Some(drawing);
         }
         let drawing = match shape {
-            MaskShape::Brush { strokes } => {
-                // One more stroke is drawn over the earlier ones.
-                let earlier = self.kept.iter().rposition(|(kept, kept_size, _)| {
-                    matches!(kept, MaskShape::Brush { strokes: kept }
-                        if kept_size == &size && !kept.is_empty() && strokes.starts_with(kept))
-                });
-                let (mut drawing, done) = match earlier.map(|index| self.kept.remove(index)) {
-                    Some((MaskShape::Brush { strokes: kept }, _, drawing)) => (
-                        Arc::try_unwrap(drawing).unwrap_or_else(|shared| Drawing {
-                            width: shared.width,
-                            height: shared.height,
-                            values: shared.values.clone(),
-                        }),
-                        kept.len(),
-                    ),
-                    _ => (Drawing::empty(size.0, size.1), 0),
-                };
-                drawing.draw(&strokes[done..]);
-                drawing
-            }
+            MaskShape::Brush { strokes } => self.brush(strokes, size),
             MaskShape::Image {
                 image,
                 quarters,
@@ -427,6 +411,52 @@ impl Drawings {
         }
         self.kept.push((shape.clone(), size, drawing.clone()));
         Some(drawing)
+    }
+
+    /// Draws strokes over the earlier ones that are kept.
+    fn brush(&mut self, strokes: &[Stroke], size: (u32, u32)) -> Drawing {
+        let Some((last, below)) = strokes.split_last() else {
+            return Drawing::empty(size.0, size.1);
+        };
+        // The step before this one, when the last stroke was shorter.
+        self.kept.retain(|(shape, kept_size, _)| {
+            !matches!(shape, MaskShape::Brush { strokes: kept }
+                if kept_size == &size && kept.len() == strokes.len() && kept.starts_with(below))
+        });
+        let is_ready = matches!(&self.below, Some((kept, kept_size, _))
+            if kept_size == &size && kept == below);
+        if !is_ready {
+            self.below = Some((below.to_vec(), size, self.strokes_below(below, size)));
+        }
+        let mut drawing = match &self.below {
+            Some((_, _, drawing)) => drawing.clone(),
+            None => Drawing::empty(size.0, size.1),
+        };
+        drawing.draw(std::slice::from_ref(last));
+        drawing
+    }
+
+    fn strokes_below(&mut self, strokes: &[Stroke], size: (u32, u32)) -> Drawing {
+        let known = |(shape, kept_size, _): &(MaskShape, (u32, u32), Arc<Drawing>)| match shape {
+            MaskShape::Brush { strokes: kept }
+                if kept_size == &size && strokes.starts_with(kept) =>
+            {
+                Some(kept.len())
+            }
+            _ => None,
+        };
+        let longest = (0..self.kept.len())
+            .filter_map(|index| Some((known(&self.kept[index])?, index)))
+            .max();
+        let (mut drawing, done) = match longest {
+            Some((count, index)) => {
+                let (_, _, drawing) = self.kept.remove(index);
+                (Arc::unwrap_or_clone(drawing), count)
+            }
+            None => (Drawing::empty(size.0, size.1), 0),
+        };
+        drawing.draw(&strokes[done..]);
+        drawing
     }
 }
 
@@ -766,6 +796,51 @@ mod tests {
             .unwrap();
         assert_eq!(step_by_step.values, at_once.values);
         assert_eq!(drawings.kept.len(), 1);
+    }
+
+    #[test]
+    fn a_growing_stroke_does_not_draw_the_earlier_ones_again() {
+        let size = (300, 200);
+        let stroke = |points: Vec<f32>| Stroke {
+            points,
+            radius: 0.08,
+            hardness: 0.3,
+            opacity: 0.7,
+            erase: false,
+        };
+        let earlier = [
+            stroke(vec![0.2, 0.2, 0.3, 0.8]),
+            stroke(vec![0.6, 0.2, 0.5, 0.8]),
+        ];
+        let step = |points: Vec<f32>| {
+            let mut strokes = earlier.to_vec();
+            strokes.push(stroke(points));
+            MaskShape::Brush { strokes }
+        };
+        let mut drawings = Drawings::default();
+        drawings.get(&step(vec![0.1, 0.5]), size, &Images::new());
+        // Whoever starts from this again shows it. Drawing the strokes would not.
+        let (_, _, below) = drawings.below.as_mut().unwrap();
+        below.values[0] = 77;
+        let mut points = vec![0.1, 0.5];
+        for x in 2..6 {
+            points.extend([0.1 * x as f32, 0.5]);
+            let drawing = drawings.get(&step(points.clone()), size, &Images::new());
+            assert_eq!(drawing.unwrap().values[0], 77);
+        }
+        // Steps that are over are not kept.
+        assert_eq!(drawings.kept.len(), 1);
+
+        // Another photo and other strokes start anew.
+        let other = drawings.get(&step(points.clone()), (200, 300), &Images::new());
+        assert_eq!(other.unwrap().values[0], 0);
+        let mut grown = Drawings::default();
+        for end in [2, 4, points.len()] {
+            grown.get(&step(points[..end].to_vec()), size, &Images::new());
+        }
+        let grown = grown.get(&step(points.clone()), size, &Images::new());
+        let at_once = Drawings::default().get(&step(points), size, &Images::new());
+        assert_eq!(grown.unwrap().values, at_once.unwrap().values);
     }
 
     #[test]

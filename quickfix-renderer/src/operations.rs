@@ -204,6 +204,11 @@ impl PreviewPipeline {
         self.forget_results();
     }
 
+    /// What [`Self::set_image`] was given, for an export with the same adjustments.
+    pub fn images(&self) -> &Images {
+        &self.images
+    }
+
     pub fn remove_image(&mut self, name: &str) {
         if self.images.remove(name).is_some() {
             self.forget_results();
@@ -720,12 +725,28 @@ impl ReadyLayer {
         }
     }
 
-    /// Changes `img` where `mask` is not 0.
+    /// Changes `img` where `mask` is not 0. `radii` are those of the whole photo.
     fn apply(&self, img: &mut RgbaImage, mask: &[u8], radii: Radii) {
-        if mask.iter().all(|value| *value == 0) {
+        let (width, height) = img.dimensions();
+        let Some(area) = Area::of_mask(mask, width) else {
             return;
-        }
-        let mut changed = img.clone();
+        };
+        // Only this part is calculated, with the pixels around it that the effects look at.
+        let around = area.grown(reach(&self.adjustments, radii) as u32, width, height);
+        self.apply_within(img, mask, radii, area, around);
+    }
+
+    /// Changes `area` with what the effects make of the pixels of `around`.
+    fn apply_within(
+        &self,
+        img: &mut RgbaImage,
+        mask: &[u8],
+        radii: Radii,
+        area: Area,
+        around: Area,
+    ) {
+        let width = img.width();
+        let mut changed = around.cut_out(img);
         let tone = self.tone.as_ref();
         apply_colors(&mut changed, &self.adjustments, tone, None, radii);
         if let Some(sharpen) = &self.adjustments.sharpen {
@@ -734,14 +755,81 @@ impl ReadyLayer {
         // Shares of 256, so that a full mask takes over the new value exactly.
         let shares: [i32; 256] =
             std::array::from_fn(|value| (value as f32 / 255.0 * self.opacity * 256.0 + 0.5) as i32);
-        let pixels = img.as_chunks_mut::<4>().0.iter_mut();
-        for ((old, new), mask) in pixels.zip(changed.as_chunks::<4>().0).zip(mask) {
-            let share = shares[*mask as usize];
-            for c in 0..3 {
-                let difference = new[c] as i32 - old[c] as i32;
-                old[c] = (old[c] as i32 + ((difference * share + 128) >> 8)) as u8;
+        let columns = area.width as usize;
+        for y in area.y..area.y + area.height {
+            let start = y as usize * width as usize + area.x as usize;
+            let new_start =
+                (y - around.y) as usize * around.width as usize + (area.x - around.x) as usize;
+            let old = img.as_chunks_mut::<4>().0[start..][..columns].iter_mut();
+            let new = &changed.as_chunks::<4>().0[new_start..][..columns];
+            for ((old, new), mask) in old.zip(new).zip(&mask[start..][..columns]) {
+                let share = shares[*mask as usize];
+                for c in 0..3 {
+                    let difference = new[c] as i32 - old[c] as i32;
+                    old[c] = (old[c] as i32 + ((difference * share + 128) >> 8)) as u8;
+                }
             }
         }
+    }
+}
+
+/// A part of an image.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Area {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl Area {
+    /// The smallest part with all values that are not 0, or `None` if there are none.
+    fn of_mask(mask: &[u8], width: u32) -> Option<Self> {
+        let rows = || mask.chunks_exact(width as usize);
+        let is_used = |row: &[u8]| row.iter().any(|value| *value != 0);
+        let top = rows().position(is_used)?;
+        let bottom = rows().rposition(is_used)?;
+        let (mut left, mut right) = (width as usize, 0);
+        for row in rows().take(bottom + 1).skip(top) {
+            let Some(first) = row.iter().position(|value| *value != 0) else {
+                continue;
+            };
+            left = left.min(first);
+            right = right.max(row.iter().rposition(|value| *value != 0).unwrap_or(first));
+        }
+        Some(Self {
+            x: left as u32,
+            y: top as u32,
+            width: (right + 1 - left) as u32,
+            height: (bottom + 1 - top) as u32,
+        })
+    }
+
+    /// With `border` more pixels on each side, as far as the image has them.
+    fn grown(self, border: u32, width: u32, height: u32) -> Self {
+        let (x, y) = (self.x.saturating_sub(border), self.y.saturating_sub(border));
+        Self {
+            x,
+            y,
+            width: (self.x + self.width + border).min(width) - x,
+            height: (self.y + self.height + border).min(height) - y,
+        }
+    }
+
+    fn cut_out(self, img: &RgbaImage) -> RgbaImage {
+        let stride = img.width() as usize * 4;
+        let columns = self.width as usize * 4;
+        let mut pixels = Vec::with_capacity(columns * self.height as usize);
+        for row in img
+            .as_raw()
+            .chunks_exact(stride)
+            .skip(self.y as usize)
+            .take(self.height as usize)
+        {
+            pixels.extend_from_slice(&row[self.x as usize * 4..][..columns]);
+        }
+        ImageBuffer::from_raw(self.width, self.height, pixels)
+            .expect("the area lies within the image")
     }
 }
 
@@ -917,14 +1005,19 @@ pub fn final_render_with_images(
     let (crop_off_x, crop_off_y) = (crop_x as i32, crop_y as i32);
     let map = SourceMap::new(source_width, source_height, adjustments);
 
-    // Convert source to image for random access
-    // Note: This allocation is unavoidable unless we use raw pointers/unsafe heavily for the source.
-    let mut source_img =
-        ImageBuffer::<Rgba<u8>, Vec<u8>>::from_vec(source_width, source_height, data.to_vec())
-            .ok_or("Invalid source buffer")?;
-    if let Some(retouch) = &adjustments.retouch {
-        crate::retouch::apply(&mut source_img, retouch, images);
-    }
+    // Only repairs change the photo. A copy of a large one takes hundreds of megabytes.
+    let repaired = match &adjustments.retouch {
+        Some(retouch) => {
+            let mut copy = RgbaImage::from_raw(source_width, source_height, data.to_vec())
+                .ok_or("Invalid source buffer")?;
+            crate::retouch::apply(&mut copy, retouch, images);
+            Some(copy)
+        }
+        None => None,
+    };
+    let pixels = repaired.as_ref().map_or(data, |image| image.as_raw());
+    let source_img =
+        PixelsOf::from_raw(source_width, source_height, pixels).ok_or("Invalid source buffer")?;
 
     let mut drawings = Drawings::default();
     let size = (source_width, source_height);
@@ -946,8 +1039,9 @@ pub fn final_render_with_images(
     for (layer, _) in &layers {
         padding += reach(&layer.adjustments, radii);
     }
-    // Larger tiles if the borders would be most of the work.
-    let tile_size = (padding as u32 * 2).clamp(512, 2048);
+    // Larger tiles if the borders would be most of the work: with four times the border,
+    // each pixel is calculated at most 2.25 times.
+    let tile_size = (padding as u32 * 4).clamp(512, 2048);
     let noise = adjustments.grain.as_ref().and_then(grain_noise);
     let tone = ToneTables::new(adjustments);
     // Without a geometric change pixels are copied instead of resampled.
@@ -1016,18 +1110,8 @@ pub fn final_render_with_images(
             layer.apply(&mut tile_buffer, mask, radii);
         }
 
-        // Vignette needs Global coords: (pad_x, pad_y) are the global coords of the top-left of this tile.
+        // By its place in the whole photo, which starts left of it and above for some.
         if let Some(vignette) = &adjustments.vignette {
-            // Ensure we handle negative pad_x correctly?
-            // apply_vignette expects u32.
-            // We shouldn't actually start with negative pad_x in the buffer if we clamped?
-            // No, we loop tx 0..pad_w.
-            // pad_x can be negative (e.g. -128).
-            // So global_x = -128 + tx.
-            // apply_vignette_in_place takes (u32, u32).
-            // We should probably modify apply_vignette to take i32 offsets?
-            // Or just clamp inside?
-            // Actually, if we pass pad_x as i32, we can do the math inside.
             apply_vignette_in_place(&mut tile_buffer, vignette, pad_x, pad_y, final_w, final_h);
         }
 
@@ -1039,7 +1123,14 @@ pub fn final_render_with_images(
             apply_grain_noise(&mut tile_buffer, grain, noise, pad_x as u32, pad_y as u32);
         }
 
-        tile_buffer
+        // The border is of no more use, and tiles wait for all others of their batch.
+        let inside = Area {
+            x: padding as u32,
+            y: padding as u32,
+            width: limit_w,
+            height: limit_h,
+        };
+        inside.cut_out(&tile_buffer)
     };
 
     let origins: Vec<(u32, u32)> = (0..final_h)
@@ -1053,13 +1144,10 @@ pub fn final_render_with_images(
 
     let mut result = vec![0u8; final_w as usize * final_h as usize * 4];
     let mut copy_tile = |(x, y): (u32, u32), tile: &RgbaImage| {
-        let columns = std::cmp::min(tile_size, final_w - x) as usize * 4;
-        let rows = std::cmp::min(tile_size, final_h - y) as usize;
-        let tile_stride = tile.width() as usize * 4;
-        for row in 0..rows {
-            let from = (row + padding as usize) * tile_stride + padding as usize * 4;
+        let columns = tile.width() as usize * 4;
+        for (row, pixels) in tile.as_raw().chunks_exact(columns).enumerate() {
             let to = ((y as usize + row) * final_w as usize + x as usize) * 4;
-            result[to..to + columns].copy_from_slice(&tile.as_raw()[from..from + columns]);
+            result[to..to + columns].copy_from_slice(pixels);
         }
     };
 
@@ -1084,7 +1172,10 @@ pub fn final_render_with_images(
     Ok((result, final_w, final_h))
 }
 
-fn get_pixel_clamped(img: &RgbaImage, x: i32, y: i32) -> Rgba<u8> {
+/// An image that somebody else owns.
+type PixelsOf<'a> = ImageBuffer<Rgba<u8>, &'a [u8]>;
+
+fn get_pixel_clamped(img: &PixelsOf, x: i32, y: i32) -> Rgba<u8> {
     let w = img.width() as i32;
     let h = img.height() as i32;
     let x = x.max(0).min(w - 1);
@@ -1105,7 +1196,11 @@ fn cubic_weights(t: f32) -> [f32; 4] {
 }
 
 #[inline]
-fn sample_bicubic(img: &RgbaImage, u: f32, v: f32) -> Rgba<u8> {
+fn sample_bicubic<P: std::ops::Deref<Target = [u8]>>(
+    img: &ImageBuffer<Rgba<u8>, P>,
+    u: f32,
+    v: f32,
+) -> Rgba<u8> {
     let (x, y) = (u - 0.5, v - 0.5);
     let (x_floor, y_floor) = (x.floor(), y.floor());
     let weights_x = cubic_weights(x - x_floor);
@@ -3729,6 +3824,68 @@ mod tests {
     fn a_source_has_to_have_the_size_it_names() {
         assert!(Source::new(vec![0; 16], 2, 2).is_ok());
         assert!(Source::new(vec![0; 16], 2, 3).is_err());
+    }
+
+    #[test]
+    fn a_layer_with_a_small_mask_needs_no_other_pixels() {
+        let (width, height) = (900, 640);
+        let mut state = 7u32;
+        let photo = RgbaImage::from_fn(width, height, |x, y| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = (state >> 27) as u8;
+            let edge = if (x / 37 + y / 23) % 2 == 0 { 60 } else { 170 };
+            Rgba([edge + noise, 90 + noise, (x * 255 / width) as u8, 255])
+        });
+        let layer: Layer = serde_json::from_str(
+            r#"{"mask":[],"opacity":0.8,"adjustments":{
+                "exposure":{"exposure":0.4,"contrast":1.2},"defringe":{"purple":0.8,"green":0.6},
+                "hsl":{"red":{"hue":0.2,"saturation":0.3,"luminance":0.1}},
+                "dehaze":{"amount":0.3},"clarity":{"amount":0.6},"texture":{"amount":-0.5},
+                "sharpen":{"amount":0.7,"radius":2.5,"threshold":0.0,"masking":0.4}}}"#,
+        )
+        .unwrap();
+        let layer = ReadyLayer::new(&layer);
+        let radii = Radii::new(width, height);
+        // In the middle, at an edge and in two corners.
+        for (left, top, right, bottom) in [
+            (400, 300, 461, 333),
+            (0, 100, 13, 640),
+            (880, 0, 900, 9),
+            (0, 0, 900, 640),
+        ] {
+            let mask: Vec<u8> = (0..width * height)
+                .map(|i| (i % width, i / width))
+                .map(|(x, y)| {
+                    let inside = (left..right).contains(&x) && (top..bottom).contains(&y);
+                    if inside {
+                        40 + (x % 200) as u8
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let area = Area::of_mask(&mask, width).unwrap();
+            let (columns, rows) = (right - left, bottom - top);
+            let expected = Area {
+                x: left,
+                y: top,
+                width: columns,
+                height: rows,
+            };
+            assert_eq!(area, expected);
+            let whole = Area {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+            let (mut part, mut all) = (photo.clone(), photo.clone());
+            layer.apply(&mut part, &mask, radii);
+            layer.apply_within(&mut all, &mask, radii, area, whole);
+            assert!(part == all, "mask from {left}, {top} to {right}, {bottom}");
+            assert!(part != photo);
+        }
+        assert_eq!(Area::of_mask(&vec![0; 900 * 640], width), None);
     }
 
     #[test]

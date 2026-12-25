@@ -11,9 +11,6 @@ const ctx: DedicatedWorkerGlobalScope = self as any;
 let renderer: QuickFixRenderer | null = null;
 let wasmInitPromise: Promise<void> | null = null;
 
-// Track the latest request ID to implement cancellation/superseding
-let latestRequestId = 0;
-
 // Store source image data to avoid re-transferring on every render
 let sourceImage: Uint8Array | null = null;
 let sourceWidth = 0;
@@ -35,6 +32,24 @@ async function initializeWasm() {
     }
     return wasmInitPromise;
 }
+
+/** The pixels of an image that belongs to this worker. */
+function pixelsOf(image: ImageBitmap | ArrayBuffer, width: number, height: number): Uint8Array {
+    if (image instanceof ArrayBuffer) return new Uint8Array(image);
+    const context = new OffscreenCanvas(width, height).getContext('2d');
+    if (!context) throw new Error("Could not get OffscreenCanvas context");
+    context.drawImage(image, 0, 0);
+    // Otherwise its memory stays until the garbage collector finds it.
+    image.close();
+    return new Uint8Array(context.getImageData(0, 0, width, height).data.buffer);
+}
+
+// A crash of the renderer can end up here instead of in an answer. The client would wait
+// for that answer forever.
+ctx.addEventListener('unhandledrejection', event => {
+    const error = String(event.reason);
+    ctx.postMessage({ type: 'CRASHED', payload: { error } } as WorkerResponse);
+});
 
 ctx.onmessage = async (e: MessageEvent<WorkerMessage>) => {
     const msg = e.data;
@@ -63,16 +78,7 @@ ctx.onmessage = async (e: MessageEvent<WorkerMessage>) => {
 
             case 'SET_IMAGE':
                 const { imageData: newImage, width: w, height: h } = msg.payload;
-                if (newImage instanceof ImageBitmap) {
-                    const osc = new OffscreenCanvas(w, h);
-                    const osCtx = osc.getContext('2d');
-                    if (!osCtx) throw new Error("Could not get OffscreenCanvas context");
-                    osCtx.drawImage(newImage, 0, 0);
-                    const id = osCtx.getImageData(0, 0, w, h);
-                    sourceImage = new Uint8Array(id.data.buffer);
-                } else {
-                    sourceImage = new Uint8Array(newImage as ArrayBuffer);
-                }
+                sourceImage = pixelsOf(newImage, w, h);
                 sourceWidth = w;
                 sourceHeight = h;
                 sourceKept = false;
@@ -98,43 +104,11 @@ ctx.onmessage = async (e: MessageEvent<WorkerMessage>) => {
 
                 const { requestId: fReqId, imageData: fImgData, width: fW, height: fH, adjustments: fAdj } = msg.payload;
 
-                // Simple Cancellation check
-                if (fReqId < latestRequestId) {
-                    return;
-                }
-                // Don't update latestRequestId for final render? It's a parallel/long running task?
-                // Actually, export acts as a render. If user changes sliders during export, we probably want to cancel export?
-                // Or maybe export blocking?
-                // Let's assume it respects same ID.
-                latestRequestId = fReqId;
-
-                // Determine which image data to use
-                let fData: Uint8Array;
-                if (fImgData) {
-                    if (fImgData instanceof ImageBitmap) {
-                        const osc = new OffscreenCanvas(fW, fH);
-                        const osCtx = osc.getContext('2d');
-                        if (!osCtx) throw new Error("Could not get OffscreenCanvas context");
-                        osCtx.drawImage(fImgData, 0, 0);
-                        const id = osCtx.getImageData(0, 0, fW, fH);
-                        fData = new Uint8Array(id.data.buffer);
-                    } else {
-                        fData = new Uint8Array(fImgData as ArrayBuffer);
-                    }
-                } else if (sourceImage) {
-                    fData = sourceImage;
-                } else {
-                    throw new Error("No image data provided and no source image set");
-                }
+                const fData = fImgData ? pixelsOf(fImgData, fW, fH) : sourceImage;
+                if (!fData) throw new Error("No image data provided and no source image set");
 
                 const fResult = await renderer.final_render(fData, fW, fH, fAdj);
-
-                if (fReqId < latestRequestId) {
-                    fResult.free();
-                    return;
-                }
-
-                const fResData = fResult.data;
+                const fResData = fResult.takeData();
                 const fResBuffer = fResData.buffer as ArrayBuffer;
 
                 const fResponse: WorkerResponse = {
@@ -155,13 +129,6 @@ ctx.onmessage = async (e: MessageEvent<WorkerMessage>) => {
 
                 const { requestId, imageData, width, height, adjustments, sourceId } = msg.payload;
 
-                // Cancellation check: if a newer request has come in since we started processing (or queued),
-                // we technically can't know easily without peeking the queue, but we can track "latest seen".
-                if (requestId < latestRequestId) {
-                    return;
-                }
-                latestRequestId = requestId;
-
                 const startTime = performance.now();
 
                 // Determine which image data to use
@@ -169,16 +136,7 @@ ctx.onmessage = async (e: MessageEvent<WorkerMessage>) => {
                 let source = sourceId;
                 if (imageData) {
                     // Use provided image data (stateless mode)
-                    if (imageData instanceof ImageBitmap) {
-                        const osc = new OffscreenCanvas(width, height);
-                        const osCtx = osc.getContext('2d');
-                        if (!osCtx) throw new Error("Could not get OffscreenCanvas context");
-                        osCtx.drawImage(imageData, 0, 0);
-                        const id = osCtx.getImageData(0, 0, width, height);
-                        data = new Uint8Array(id.data.buffer);
-                    } else {
-                        data = new Uint8Array(imageData as ArrayBuffer);
-                    }
+                    data = pixelsOf(imageData, width, height);
                 } else if (sourceImage) {
                     // Use stored image data (stateful mode)
                     data = sourceImage;
@@ -201,12 +159,6 @@ ctx.onmessage = async (e: MessageEvent<WorkerMessage>) => {
 
                 const result = await renderer.process_frame(data, width, height, adjustments, procOpts);
                 const endTime = performance.now();
-
-                // Check cancellation again before sending back
-                if (requestId < latestRequestId) {
-                    result.free();
-                    return;
-                }
 
                 const resultData = result.takeData();
                 const resultBuffer = resultData.buffer as ArrayBuffer; // Ensure ArrayBuffer
@@ -264,13 +216,6 @@ ctx.onmessage = async (e: MessageEvent<WorkerMessage>) => {
                 ctx.postMessage({ type: 'RESULT', payload: { requestId, value } } as WorkerResponse, [value.buffer]);
                 break;
             }
-
-            case 'CANCEL':
-                // Update latest request ID to effectively cancel any in-flight work for older IDs
-                if (msg.payload.requestId > latestRequestId) {
-                    latestRequestId = msg.payload.requestId;
-                }
-                break;
 
             case 'DISPOSE':
                 if (renderer) {

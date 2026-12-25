@@ -982,10 +982,34 @@ pub fn process_frame_sync(
     })
 }
 
+/// Lookup tables by their name. Adjustments without a name use the last one.
+#[derive(Default)]
+struct Luts {
+    tables: std::collections::HashMap<String, (Vec<f32>, u32)>,
+    last: Option<String>,
+}
+
+impl Luts {
+    fn insert(&mut self, id: Option<&str>, data: &[f32], size: u32) {
+        let id = id.unwrap_or("default").to_string();
+        self.tables.insert(id.clone(), (data.to_vec(), size));
+        self.last = Some(id);
+    }
+
+    fn find(&self, settings: &QuickFixAdjustments) -> Option<(&[f32], u32)> {
+        let named = settings.lut.as_ref();
+        let id = named
+            .and_then(|lut| lut.external_id.as_deref())
+            .or(self.last.as_deref())?;
+        let (data, size) = self.tables.get(id)?;
+        Some((data, *size))
+    }
+}
+
 // CPU Renderer wrapper to fit Renderer trait
+#[derive(Default)]
 struct CpuRenderer {
-    luts: std::collections::HashMap<String, (Vec<f32>, u32)>,
-    active_lut: Option<String>,
+    luts: Luts,
     pipeline: operations::PreviewPipeline,
     sources: std::collections::HashMap<String, operations::Source>,
 }
@@ -1002,12 +1026,12 @@ impl Renderer for CpuRenderer {
         data: &[f32],
         size: u32,
     ) -> Result<(), RendererError> {
-        let id = id
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "default".to_string());
-        self.luts.insert(id.clone(), (data.to_vec(), size));
-        self.active_lut = Some(id);
+        self.luts.insert(id, data, size);
         Ok(())
+    }
+
+    fn lut(&self, settings: &QuickFixAdjustments) -> Option<(&[f32], u32)> {
+        self.luts.find(settings)
     }
 
     fn pipeline(&mut self) -> Option<&mut operations::PreviewPipeline> {
@@ -1029,18 +1053,7 @@ impl Renderer for CpuRenderer {
         settings: &QuickFixAdjustments,
         source_id: Option<&str>,
     ) -> Result<RenderedFrame, RendererError> {
-        // Pass LUT data if available
-        // First check settings for ID
-        let lut_id = settings
-            .lut
-            .as_ref()
-            .and_then(|l| l.external_id.as_deref())
-            .or(self.active_lut.as_deref());
-
-        let lut_ref = lut_id
-            .and_then(|id| self.luts.get(id))
-            .map(|(d, s)| (d.as_slice(), *s));
-
+        let lut_ref = self.luts.find(settings);
         let frame = if data.is_empty() {
             let source = source_id.and_then(|id| self.sources.get(id));
             let source = source
@@ -1067,49 +1080,7 @@ impl Renderer for CpuRenderer {
         canvas: &web_sys::HtmlCanvasElement,
         _source_id: Option<&str>,
     ) -> Result<(), RendererError> {
-        if let Some(lut_settings) = &settings.lut {
-            if let Some(id) = &lut_settings.external_id {
-                let lut_ref = self.luts.get(id).map(|(d, s)| (d.as_slice(), *s));
-
-                let (res, w, h, _) = self
-                    .pipeline
-                    .process(data, width, height, settings, lut_ref)
-                    .map_err(RendererError::RenderFailed)?;
-                // Copy canvas stuff...
-                if canvas.width() != w || canvas.height() != h {
-                    canvas.set_width(w);
-                    canvas.set_height(h);
-                }
-
-                let ctx = canvas
-                    .get_context("2d")
-                    .map_err(|_| RendererError::RenderFailed("Failed to get 2d context".into()))?
-                    .ok_or(RendererError::RenderFailed(
-                        "Failed to get 2d context".into(),
-                    ))?
-                    .dyn_into::<web_sys::CanvasRenderingContext2d>()
-                    .map_err(|_| {
-                        RendererError::RenderFailed("Failed to cast to 2d context".into())
-                    })?;
-
-                let clamped = wasm_bindgen::Clamped(&res[..]);
-                let image_data =
-                    web_sys::ImageData::new_with_u8_clamped_array_and_sh(clamped, w, h)
-                        .map_err(|e| RendererError::RenderFailed(format!("{:?}", e)))?;
-
-                ctx.put_image_data(&image_data, 0.0, 0.0)
-                    .map_err(|e| RendererError::RenderFailed(format!("{:?}", e)))?;
-                return Ok(());
-            }
-        }
-
-        // Fallback to active logic if no ID or other cases (legacy)
-        let lut_ref = self
-            .active_lut
-            .as_ref()
-            .and_then(|id| self.luts.get(id))
-            .map(|(d, s)| (d.as_slice(), *s));
-
+        let lut_ref = self.luts.find(settings);
         let (res, w, h, _) = self
             .pipeline
             .process(data, width, height, settings, lut_ref)
@@ -1145,7 +1116,8 @@ impl Renderer for CpuRenderer {
 pub struct QuickFixRenderer {
     renderer: Box<dyn Renderer>,
     backend_name: String,
-    lut_cache: Option<(Vec<f32>, u32)>,
+    /// For exports, if the backend does not have them itself.
+    luts: Luts,
 }
 
 #[wasm_bindgen]
@@ -1167,7 +1139,7 @@ impl QuickFixRenderer {
                 return Ok(QuickFixRenderer {
                     renderer: Box::new(renderer),
                     backend_name: "webgpu".to_string(),
-                    lut_cache: None,
+                    luts: Luts::default(),
                 });
             } else if force == Some("webgpu") {
                 return Err(JsValue::from_str("WebGPU forced but failed to initialize"));
@@ -1182,7 +1154,7 @@ impl QuickFixRenderer {
                 return Ok(QuickFixRenderer {
                     renderer: Box::new(renderer),
                     backend_name: "webgl2".to_string(),
-                    lut_cache: None,
+                    luts: Luts::default(),
                 });
             } else if force == Some("webgl2") {
                 return Err(JsValue::from_str("WebGL2 forced but failed to initialize"));
@@ -1192,14 +1164,9 @@ impl QuickFixRenderer {
         // 3. Fallback to CPU
         if force.is_none() || force == Some("cpu") {
             return Ok(QuickFixRenderer {
-                renderer: Box::new(CpuRenderer {
-                    luts: std::collections::HashMap::new(),
-                    active_lut: None,
-                    pipeline: Default::default(),
-                    sources: Default::default(),
-                }),
+                renderer: Box::new(CpuRenderer::default()),
                 backend_name: "cpu".to_string(),
-                lut_cache: None,
+                luts: Luts::default(),
             });
         }
 
@@ -1257,8 +1224,9 @@ impl QuickFixRenderer {
             .await
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
-        // Cache for CPU final export
-        self.lut_cache = Some((lut.data, lut.size));
+        if self.backend_name != "cpu" {
+            self.luts.insert(id.as_deref(), &lut.data, lut.size);
+        }
         Ok(())
     }
 
@@ -1359,12 +1327,17 @@ impl QuickFixRenderer {
         let adjustments: QuickFixAdjustments = serde_wasm_bindgen::from_value(adjustments)?;
 
         // Exports always run on the CPU: tiles avoid GPU texture limits.
-        // Use cached LUT
-        let lut_ref = self.lut_cache.as_ref().map(|(d, s)| (d.as_slice(), *s));
-
-        let (res, w, h) =
-            operations::final_render_tiled(data, width, height, &adjustments, lut_ref)
-                .map_err(|e| JsValue::from_str(&e))?;
+        let images = self.renderer.pipeline().map(|p| p.images().clone());
+        let lut = self.renderer.lut(&adjustments);
+        let (res, w, h) = operations::final_render_with_images(
+            data,
+            width,
+            height,
+            &adjustments,
+            lut.or_else(|| self.luts.find(&adjustments)),
+            &images.unwrap_or_default(),
+        )
+        .map_err(|e| JsValue::from_str(&e))?;
 
         let histogram = operations::compute_histogram(&res);
 
@@ -1608,12 +1581,7 @@ mod tests {
     #[test]
     fn test_cpu_renderer_lut_caching() {
         // Instantiate CpuRenderer directly
-        let mut renderer = CpuRenderer {
-            luts: std::collections::HashMap::new(),
-            active_lut: None,
-            pipeline: Default::default(),
-            sources: Default::default(),
-        };
+        let mut renderer = CpuRenderer::default();
 
         // LUT A: Red tint (R=1.0, G=0.0, B=0.0)
         let mut lut_a = Vec::with_capacity(8 * 3);
@@ -1633,8 +1601,8 @@ mod tests {
             renderer.set_lut(Some("lut_b"), &lut_b, 2).await.unwrap();
         });
 
-        assert_eq!(renderer.luts.len(), 2);
-        assert_eq!(renderer.active_lut, Some("lut_b".to_string()));
+        assert_eq!(renderer.luts.tables.len(), 2);
+        assert_eq!(renderer.luts.last, Some("lut_b".to_string()));
 
         // 2. Prepare test image (Medium Gray)
         let input_data = vec![128, 128, 128, 255];

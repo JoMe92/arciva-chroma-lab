@@ -1,4 +1,4 @@
-import { RendererOptions, QuickFixAdjustments, Stroke, Position } from '../pkg/quickfix_renderer';
+import type { RendererOptions, QuickFixAdjustments, Stroke, Position } from '../pkg/quickfix_renderer';
 
 /** Plain-object options for initializing the renderer in the worker. */
 export type InitOptions = Partial<Pick<RendererOptions, 'preferredBackend' | 'maxPreviewSize'>> & {
@@ -14,7 +14,6 @@ export type WorkerMessage =
     | { type: 'SET_IMAGE'; payload: { imageData: ImageBitmap | ArrayBuffer; width: number; height: number } }
     | { type: 'RENDER'; payload: { imageData?: ImageBitmap | ArrayBuffer; width: number; height: number; adjustments: QuickFixAdjustments; requestId: number; sourceId?: string } }
     | { type: 'FINAL_RENDER'; payload: { imageData?: ImageBitmap | ArrayBuffer; width: number; height: number; adjustments: QuickFixAdjustments; requestId: number } }
-    | { type: 'CANCEL'; payload: { requestId: number } }
     | { type: 'DISPOSE' }
     | { type: 'UPLOAD_LUT'; payload: { content: string; extension: string } }
     | { type: 'SET_NAMED_IMAGE'; payload: { name: string; data: ArrayBuffer; width: number; height: number } }
@@ -36,4 +35,6 @@ export type WorkerResponse =
     | { type: 'FRAME_READY'; payload: { requestId: number; imageBitmap: ImageBitmap | ArrayBuffer; width: number; height: number; timing: number } }
     | { type: 'FINAL_RENDER_READY'; payload: { requestId: number; data: ArrayBuffer; width: number; height: number } }
     | { type: 'RESULT'; payload: { requestId: number; value: unknown } }
-    | { type: 'ERROR'; payload: { requestId?: number; error: string } };
+    | { type: 'ERROR'; payload: { requestId?: number; error: string } }
+    // Nothing is answered after this.
+    | { type: 'CRASHED'; payload: { error: string } };

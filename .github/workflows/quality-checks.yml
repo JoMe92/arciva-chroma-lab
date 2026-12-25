@@ -23,6 +23,8 @@ jobs:
         cache: true
     - name: Lint
       run: pixi run lint
+    - name: Check the experimental GPU backends
+      run: pixi run lint-gpu
 
   test:
     runs-on: ubuntu-latest
@@ -36,3 +38,15 @@ jobs:
         cache: true
     - name: Test
       run: pixi run test
+
+  pixels:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    # The runner has rustup, which reads `rust-toolchain.toml`.
+    - name: Install Rust
+      run: rustup toolchain install
+    - name: Compare WebAssembly with native code
+      run: node scripts/compare-pixels.mjs

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { QuickFixClient } from './client';
-import { RendererOptions, QuickFixAdjustments } from '../pkg/quickfix_renderer';
+import type { QuickFixAdjustments } from '../pkg/quickfix_renderer';
 
 // Mock the Worker API globally
 class MockWorker implements Partial<Worker> {
@@ -77,19 +77,6 @@ global.Worker = MockWorker;
 // @ts-ignore
 global.ImageBitmap = class ImageBitmap { };
 
-// Mock the WASM module imports since they don't exist in unit test environment
-vi.mock('../pkg/quickfix_renderer', () => {
-    return {
-        RendererOptions: class {
-            preferred_backend?: string;
-            constructor(backend?: string) {
-                this.preferred_backend = backend;
-            }
-        },
-        // QuickFixAdjustments is an interface, so no runtime mock needed
-    };
-});
-
 describe('QuickFixClient', () => {
     let client: QuickFixClient;
 
@@ -102,11 +89,11 @@ describe('QuickFixClient', () => {
     });
 
     it('initializes successfully', async () => {
-        await expect(client.init(new RendererOptions())).resolves.toBeUndefined();
+        await expect(client.init()).resolves.toBeUndefined();
     });
 
     it('processes a render request', async () => {
-        await client.init(new RendererOptions());
+        await client.init();
         const adjustments: QuickFixAdjustments = {};
         const result = await client.render(new ArrayBuffer(100), 10, 10, adjustments);
 
@@ -117,7 +104,7 @@ describe('QuickFixClient', () => {
     });
 
     it('handles multiple concurrent requests correctly', async () => {
-        await client.init(new RendererOptions());
+        await client.init();
         const adjustments: QuickFixAdjustments = {};
 
         const p1 = client.render(null, 10, 10, adjustments);
@@ -127,6 +114,36 @@ describe('QuickFixClient', () => {
 
         expect(r1.width).toBe(10);
         expect(r2.width).toBe(20);
+    });
+
+    describe('after a crash of the worker', () => {
+        const worker = () => (client as any).worker as MockWorker;
+        const crash = {
+            'an error event': () =>
+                worker().onerror!.call(worker() as any, { message: 'unreachable' } as ErrorEvent),
+            'a message': () =>
+                worker().emitMessage({ type: 'CRASHED', payload: { error: 'unreachable' } }),
+        };
+
+        it.each(Object.entries(crash))('nothing waits any more, told by %s', async (_name, fail) => {
+            await client.init();
+            const waiting = [client.render(null, 10, 10, {}), client.finalRender(null, 10, 10, {})];
+            expect(client.isAlive).toBe(true);
+            fail();
+            for (const request of waiting) await expect(request).rejects.toThrow('unreachable');
+            expect(client.isAlive).toBe(false);
+            // New requests neither wait nor reach the worker.
+            const send = vi.spyOn(worker(), 'postMessage');
+            await expect(client.render(null, 10, 10, {})).rejects.toThrow('unreachable');
+            await expect(client.init()).rejects.toThrow('unreachable');
+            expect(send).not.toHaveBeenCalled();
+        });
+
+        it('a worker that cannot be loaded fails at the start', async () => {
+            const start = client.init();
+            worker().onerror!.call(worker() as any, {} as ErrorEvent);
+            await expect(start).rejects.toThrow('could not be started');
+        });
     });
 
     it('answers questions about the source image', async () => {

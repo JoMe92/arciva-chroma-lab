@@ -78,7 +78,7 @@ graph TD
 * **Location:** `quickfix-renderer/ts/protocol.ts`
 * **Role:** Defines the "contract" between the Main Thread and the Worker.
 * **Responsibility:**
-  * Defines TypeScript interfaces for every message (`INIT`, `RENDER`, `CANCEL`).
+  * Defines TypeScript interfaces for every message (`INIT`, `RENDER`, `SET_IMAGE`).
   * Ensures type safety: The Worker knows exactly what data to expect.
   * **Why?** To prevent bugs where the Main Thread sends data the Worker doesn't understand.
 
@@ -124,13 +124,16 @@ Sending large images (e.g., 4K buffers) between threads can be slow if the brows
 * **How it works:** Instead of copying the memory, ownership is *transferred*. The Main Thread loses access to the buffer, and the Worker gains it instantly.
 * **Benefit:** Sending a 50MB image takes almost 0ms instead of 50-100ms.
 
-### Cancellation (Debouncing)
+### Requests That Are Outdated
 
-When a user scrubs a slider, they might generate 60 events per second. We don't want to render all 60 intermediate frames if the Worker is slow.
+When a user scrubs a slider, they might generate 60 events per second. The Worker answers every request, one after the other, and cannot see that a newer one is waiting. So do not send them all:
 
-* **Strategy:** The Worker tracks the `latestRequestId`.
-* **Logic:** If the Worker finishes request #5, but sees that request #10 has already arrived, it discards the result of #5.
-* **Benefit:** The UI always shows the *freshest* possible state without getting bogged down by old work.
+* Keep one request running, and remember only the latest settings meanwhile.
+* When the answer arrives, send a request with those settings, if there are any.
+
+### When the Worker Crashes
+
+If the renderer runs out of memory or panics, the Worker cannot answer any more. `QuickFixClient` then rejects all requests, `client.isAlive` is `false`, and a new client has to be created.
 
 ## 6. Summary of Benefits
 
