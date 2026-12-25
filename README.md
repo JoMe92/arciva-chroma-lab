@@ -54,6 +54,7 @@ The WASM build uses SIMD, which all current browsers support (Safari since 16.4)
 ## Architecture
 
 - **`quickfix-renderer`**: Rust crate compiled to WASM.
+- **`color-profiles`**: Rust crate that finds color charts and calculates calibrations, film profiles and lookup tables. See [its README](quickfix-renderer/color-profiles/README.md).
 - **`examples/minimal-viewer`**: React/Vite app demonstrating usage via Web Worker.
 
 See [Web Worker Architecture](docs/web-worker-architecture.md) for a deep dive into the worker integration.

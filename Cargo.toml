@@ -1,3 +1,7 @@
 [workspace]
-members = ["quickfix-renderer"]
+members = ["quickfix-renderer", "quickfix-renderer/color-profiles"]
 resolver = "2"
+
+# Its tests look for charts in many pictures, which takes minutes without this.
+[profile.dev.package.color-profiles]
+opt-level = 2
