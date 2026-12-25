@@ -9,15 +9,22 @@ platforms = ["linux-64"]
 [tasks]
 
 dev-example = "cd examples/minimal-viewer && pnpm run dev"
-test = "cargo test"
-lint = { cmd = "cargo fmt --check && cargo clippy --target wasm32-unknown-unknown -- -D warnings", depends-on = ["install"] }
-build = { cmd = "pnpm run build", depends-on = ["install"] }
+# Pixi brings its own compiler, which does not read `rust-toolchain.toml`.
+check-rust = "node scripts/check-rust.mjs"
+test-rust = { cmd = "cargo test", depends-on = ["check-rust"] }
+test-client = { cmd = "pnpm test --run", depends-on = ["install"] }
+test = { depends-on = ["test-rust", "test-client"] }
+lint = { cmd = "cargo fmt --check && cargo clippy --target wasm32-unknown-unknown -- -D warnings", depends-on = ["install", "check-rust"] }
+# Nobody else would notice if they no longer compile.
+lint-gpu = { cmd = "cargo check --target wasm32-unknown-unknown --features webgl2,webgpu", depends-on = ["check-rust"] }
+build = { cmd = "pnpm run build", depends-on = ["install", "check-rust"] }
 install = "pnpm install"
 docs = { cmd = "pnpm run build:wasm && cargo doc --no-deps --open && pnpm run docs", depends-on = ["install"] }
 
 [dependencies]
-rust = ">=1.75"
-rust-std-wasm32-unknown-unknown = ">=1.75"
+# The version of `rust-toolchain.toml`.
+rust = "==1.100.1"
+rust-std-wasm32-unknown-unknown = "==1.100.1"
 nodejs = ">=20"
 pnpm = ">=8"
 binaryen = ">=116"

@@ -4,9 +4,9 @@
 //! WASM:   `cargo build --release --example bench_effects --target wasm32-wasip1`, then
 //!         `node scripts/run-wasi.mjs target/wasm32-wasip1/release/examples/bench_effects.wasm`
 //!
-//! An argument limits the run to the effect of that name.
+//! An argument limits the run to the effect of that name. `--checksums` prints only those.
 use quickfix_renderer::{
-    operations::{process_frame_internal, PreviewPipeline, Source},
+    operations::{final_render_tiled, process_frame_internal, PreviewPipeline, Source},
     QuickFixAdjustments,
 };
 use std::time::Instant;
@@ -106,6 +106,10 @@ const EFFECTS: &[(&str, &str)] = &[
         r#"{"layers":[{"adjustments":{"exposure":{"exposure":-0.7}},"mask":[{"type":"brush","strokes":[{"points":[0.2,0.2,0.4,0.3,0.6,0.7,0.8,0.6],"radius":0.05}]}]}]}"#,
     ),
     (
+        "layer, brush, local",
+        r#"{"layers":[{"adjustments":{"clarity":{"amount":0.6},"texture":{"amount":0.4},"sharpen":{"amount":0.5,"radius":1.5,"threshold":0.0}},"mask":[{"type":"brush","strokes":[{"points":[0.6,0.6,0.7,0.65],"radius":0.05}]}]}]}"#,
+    ),
+    (
         "heal",
         r#"{"retouch":[{"type":"heal","strokes":[{"points":[0.4,0.4,0.6,0.5],"radius":0.04}],"offset":[0.2,0.2]}]}"#,
     ),
@@ -142,6 +146,17 @@ fn main() {
     let (width, height) = (1440u32, 960u32);
     let data = photo(width, height);
     let only = std::env::args().nth(1);
+    if only.as_deref() == Some("--checksums") {
+        for (name, json) in EFFECTS {
+            let adjustments: QuickFixAdjustments = serde_json::from_str(json).unwrap();
+            let preview = process_frame_internal(&data, width, height, &adjustments, None);
+            let export = final_render_tiled(&data, width, height, &adjustments, None);
+            let (preview, export) = (preview.unwrap().0, export.unwrap().0);
+            let sums = (checksum(&preview), checksum(&export));
+            println!("{name:<24}{:016x} {:016x}", sums.0, sums.1);
+        }
+        return;
+    }
     for (name, json) in EFFECTS {
         if only.as_ref().is_some_and(|only| only != name) {
             continue;

@@ -1,4 +1,4 @@
-# The package is built with this version. Newer versions generate faster SIMD code,
+# The package is built with this version, which `pixi.toml` names as well. Newer versions generate faster SIMD code,
 # so compare `cargo run --release --example bench_effects` before and after an update.
 [toolchain]
 channel = "1.100.1"
