@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.7.0...v0.8.0) (2026-12-24)
+
+
+### Features
+
+* turn scans of negatives into photos ([#93](https://github.com/JoMe92/arciva-chroma-lab/issues/93)) ([6244a58](https://github.com/JoMe92/arciva-chroma-lab/commit/6244a5882ce6fdef56b1c08b49ac543781d5e6b2)), refs [#70](https://github.com/JoMe92/arciva-chroma-lab/issues/70)
+
 ## [0.7.0](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.6.0...v0.7.0) (2026-12-24)
 
 
