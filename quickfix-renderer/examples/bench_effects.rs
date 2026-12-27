@@ -106,6 +106,14 @@ const EFFECTS: &[(&str, &str)] = &[
         r#"{"layers":[{"adjustments":{"exposure":{"exposure":-0.7}},"mask":[{"type":"brush","strokes":[{"points":[0.2,0.2,0.4,0.3,0.6,0.7,0.8,0.6],"radius":0.05}]}]}]}"#,
     ),
     (
+        "look, tones",
+        r#"{"look":{"strength":0.8,"adjustments":{"exposure":{"exposure":0.3,"contrast":1.1},"curves":{"intensity":1,"master":{"points":[{"x":0,"y":0.05},{"x":1,"y":0.95}]}}}}}"#,
+    ),
+    (
+        "look, colors",
+        r#"{"look":{"strength":0.8,"adjustments":{"exposure":{"exposure":0.3},"color":{"saturation":-0.2},"splitToning":{"shadowHue":220,"shadowSat":0.4,"highlightHue":40,"highlightSat":0.3,"balance":0}}}}"#,
+    ),
+    (
         "heal",
         r#"{"retouch":[{"type":"heal","strokes":[{"points":[0.4,0.4,0.6,0.5],"radius":0.04}],"offset":[0.2,0.2]}]}"#,
     ),

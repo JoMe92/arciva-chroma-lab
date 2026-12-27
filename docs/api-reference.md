@@ -77,6 +77,14 @@ Helper method to render directly to an HTML Canvas element.
   - Same as `process_frame`, but takes a `canvas` element instead of returning data.
 - **Returns**: Promise resolving when rendering is complete.
 
+#### `set_lut(lut: LutResult, id?: string): Promise<void>`
+
+Keeps a color table for `lut` of the photo. `lut.externalId` names one; without it, the last one counts.
+
+#### `set_look_lut(lut: LutResult | null, id?: string): void`
+
+The same for the `lut` of looks, in a place of its own. `null` forgets the table with this id, or all of them. `QuickFixClient` has `uploadLookLut` and `removeLookLut`.
+
 #### `get backend(): string`
 
 Returns the name of the currently active backend: `"webgpu"`, `"webgl2"`, or `"cpu"`.
@@ -119,6 +127,7 @@ interface QuickFixAdjustments {
   texture?: TextureSettings;
   defringe?: DefringeSettings;
   negative?: NegativeSettings;
+  look?: LookSettings;
   // and others, see the types of the package
 }
 ```
@@ -177,15 +186,41 @@ interface ColorSettings {
 }
 ```
 
+#### `LookSettings`
+
+```typescript
+interface LookSettings {
+  id?: string;                   // Only for the interface
+  name?: string;                 // Only for the interface
+  strength?: number;             // 0.0 to 1.0, 1.0 by default
+  adjustments?: LookAdjustments; // Those of a layer, and lut, grain and vignette
+}
+```
+
+See [Looks](renderer-integration.md#looks).
+
 #### `GrainSettings`
 
 ```typescript
 interface GrainSettings {
-  amount: number;                     // 0.0 to 1.0
-  size: "fine" | "medium" | "coarse"; // Grain texture size
-  seed?: number;                      // Optional seed for deterministic noise
+  amount: number;                      // 0.0 to 1.0
+  size?: "fine" | "medium" | "coarse"; // The simple grain, ignored with a profile
+  seed?: number;                       // One for each photo, 42 by default
+
+  profile?: string;                    // A film, see GRAIN_PROFILES
+  // Only with a profile:
+  scale?: number;                      // 0.5 to 2.0, times the size of the film's grain
+  roughness?: number;                  // 0.0 (even) to 1.0 (clumps), 0.5 by default
+  format?: "small" | "medium" | "large"; // 35 mm, 6x7 or 4x5
+  color?: number;                      // 0.0 (gray) to 1.0 (independent colors)
+  shadows?: number;                    // 0.0 to 1.0, how much grain the tones get
+  midtones?: number;
+  highlights?: number;
+  photo?: GrainPhoto;                  // Only if a part of a photo is rendered
 }
 ```
+
+`GRAIN_PROFILES` in `@JoMe92/quickfix-renderer/grain.js` lists all films with their `id`, `group`, natural share of `color` and whether `format` makes sense. It does not load WASM. In Rust, it is `grain::GRAIN_PROFILES`. See [Film grain](renderer-integration.md#film-grain).
 
 #### `GeometrySettings`
 

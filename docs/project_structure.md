@@ -44,6 +44,8 @@ This is the **manifest file** for Rust, similar to `package.json` in Node.js.
 * **`operations.rs`**: The **CPU implementation**.
   * Pure Rust code that manipulates pixel buffers directly.
   * Serves as the "Reference Implementation" for correctness.
+* **`look.rs`**: The look, a step between the light and color of the photo and its layers.
+* **`grain.rs`**: The library of film grain.
 * **`webgpu.rs`**: The **WebGPU backend**.
   * Manages the GPU device, pipelines, and buffers using the `wgpu` crate.
 * **`webgl.rs`**: The **WebGL2 backend**.
