@@ -1,5 +1,6 @@
 use crate::colors;
 use crate::geometry::SourceMap;
+use crate::grain::{Fields, FilmGrain};
 use crate::look::{Lut, Luts};
 use crate::masks::{Drawings, Images, Mask, MaskPart};
 use crate::{
@@ -39,7 +40,7 @@ pub(crate) fn clamp(v: f32, min_val: f32, max_val: f32) -> f32 {
 }
 
 #[inline(always)]
-fn clamp_u8(v: f32) -> u8 {
+pub(crate) fn clamp_u8(v: f32) -> u8 {
     if cfg!(target_arch = "wasm32") {
         // Same result as below, but the direct conversion has no SIMD form in WASM.
         clamp(v, 0.0, 255.0) as i32 as u8
@@ -113,6 +114,7 @@ pub struct PreviewPipeline {
     masks: Vec<(StepKey, Vec<MaskPart>, Arc<Vec<u8>>)>,
     drawings: Drawings,
     images: Images,
+    grain: Fields,
 }
 
 /// Identifies the photo and all settings that led to an image.
@@ -163,7 +165,15 @@ impl PreviewPipeline {
         for layer in &layers {
             masks.push(self.mask(&img, &key, &layer.mask, (width, height), adjustments));
         }
-        Ok(finish_frame(img, adjustments, luts.into(), &layers, &masks))
+        Ok(finish_frame(
+            img,
+            adjustments,
+            luts.into(),
+            &layers,
+            &masks,
+            (width, height),
+            &mut self.grain,
+        ))
     }
 
     /// How much layer `index` changes each pixel of the finished frame, from 0 to 255,
@@ -502,6 +512,8 @@ fn finish_frame(
     luts: Luts,
     layers: &[&Layer],
     masks: &[Arc<Vec<u8>>],
+    size: (u32, u32),
+    fields: &mut Fields,
 ) -> (Vec<u8>, u32, u32, Vec<u32>) {
     let (w, h) = img.dimensions();
     let radii = Radii::new(w, h);
@@ -528,7 +540,14 @@ fn finish_frame(
 
     // 9. Grain
     if let Some(grain) = &adjustments.final_grain() {
-        apply_grain_in_place(&mut img, grain, 0, 0);
+        let crop = adjustments.crop.as_ref();
+        let (x, y, ..) = crop.map_or((0, 0, w, h), |crop| crop_region(size.0, size.1, crop));
+        if let Some(film) = FilmGrain::new(grain, size, (x, y)) {
+            let field = film.kept_field([0, 0, w, h], fields);
+            film.apply(&mut img, &field, 0, 0, w);
+        } else {
+            apply_grain_in_place(&mut img, grain, 0, 0);
+        }
     }
 
     let raw = img.into_raw();
@@ -640,7 +659,13 @@ pub fn final_render_with_images<'a>(
     let tile_size = (padding as u32 * 2).clamp(512, 2048);
     let vignette = adjustments.final_vignette();
     let grain = adjustments.final_grain();
-    let noise = grain.as_ref().and_then(grain_noise);
+    let film = grain
+        .as_ref()
+        .and_then(|grain| FilmGrain::new(grain, size, (crop_x, crop_y)));
+    let noise = grain
+        .as_ref()
+        .filter(|_| film.is_none())
+        .and_then(grain_noise);
     let tone = ToneTables::new(adjustments);
     // Without a geometric change pixels are copied instead of resampled.
     let resamples = map.resamples();
@@ -728,6 +753,17 @@ pub fn final_render_with_images<'a>(
             apply_sharpen_in_place(&mut tile_buffer, sharpen);
         }
 
+        if let Some(film) = &film {
+            // Not for the border, which is cut off.
+            let field = film.field([x, y, limit_w, limit_h]);
+            film.apply(
+                &mut tile_buffer,
+                &field,
+                padding as u32,
+                padding as u32,
+                limit_w,
+            );
+        }
         if let (Some(grain), Some(noise)) = (&grain, &noise) {
             apply_grain_noise(&mut tile_buffer, grain, noise, pad_x as u32, pad_y as u32);
         }
@@ -2875,6 +2911,7 @@ mod tests {
                 amount: 0.3,
                 size: "medium".into(),
                 seed: Some(7),
+                ..Default::default()
             }),
             ..Default::default()
         };

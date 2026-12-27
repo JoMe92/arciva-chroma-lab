@@ -11,7 +11,9 @@ const newFiles = [
     'worker.js',
     'worker.d.ts',
     'protocol.js',
-    'protocol.d.ts'
+    'protocol.d.ts',
+    'grain.js',
+    'grain.d.ts'
 ];
 
 if (pkg.files) {

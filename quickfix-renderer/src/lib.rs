@@ -5,6 +5,7 @@ use wasm_bindgen::prelude::*;
 pub mod api_types;
 mod colors;
 pub mod geometry;
+pub mod grain;
 pub mod look;
 pub mod lut_parser;
 pub mod masks;
@@ -114,9 +115,39 @@ pub struct ColorSettings {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct GrainSettings {
-    pub amount: f32,
-    pub size: String, // "fine", "medium", "coarse"
+    pub amount: f32, // 0.0 to 1.0
+    /// "fine", "medium" or "coarse", for the simple grain without a profile.
+    #[serde(default)]
+    pub size: String,
     pub seed: Option<u64>,
+
+    /// The `id` of one of the [`grain::GRAIN_PROFILES`]. An unknown one is like none. All
+    /// that follows only counts with a profile.
+    pub profile: Option<String>,
+    /// Times the size of the grain of the profile, from 0.5 to 2.
+    pub scale: Option<f32>,
+    /// From 0 (even) to 1 (clumps). 0.5 is that of the profile.
+    pub roughness: Option<f32>,
+    /// "small", "medium" or "large", which makes the grain finer.
+    pub format: Option<String>,
+    /// From 0 (gray) to 1 (independent colors). The default is that of the profile.
+    pub color: Option<f32>,
+    /// How much grain the tones get, from 0 to 1.
+    pub shadows: Option<f32>,
+    pub midtones: Option<f32>,
+    pub highlights: Option<f32>,
+    /// Only if the pixels to render are a part of a photo.
+    pub photo: Option<GrainPhoto>,
+}
+
+/// The whole, uncropped photo in pixels of the part that is rendered, and where the part is.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrainPhoto {
+    pub width: f64,
+    pub height: f64,
+    pub x: f64,
+    pub y: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -610,9 +641,37 @@ export interface ColorSettings {
 }
 
 export interface GrainSettings {
+    /** From 0 to 1. */
     amount: number;
-    size: "fine" | "medium" | "coarse";
+    /** The simple grain, which counts in pixels of the result. Ignored with a profile. */
+    size?: "fine" | "medium" | "coarse";
+    /** Set once for each photo, so that not all of them have the same grain. */
     seed?: number;
+    /** A film, see `GRAIN_PROFILES`. The fields below only count with one. */
+    profile?: string;
+    /** Size of the grain compared with that of the film, from 0.5 to 2. The default is 1. */
+    scale?: number;
+    /** From 0 (even) to 1 (clumps). The default 0.5 is that of the film. */
+    roughness?: number;
+    /** 35 mm, 6x7 or 4x5. A larger film has finer grain. */
+    format?: "small" | "medium" | "large";
+    /** From 0 (gray) to 1 (independent colors). The default is that of the film. */
+    color?: number;
+    /** How much grain the tones get, from 0 to 1. The default is 1. */
+    shadows?: number;
+    midtones?: number;
+    highlights?: number;
+    /** Only if `data` is a part of a photo. Not to be saved. */
+    photo?: GrainPhoto;
+}
+
+/** The whole, uncropped photo in pixels of the part that is rendered. */
+export interface GrainPhoto {
+    width: number;
+    height: number;
+    /** Left and top of the part in it. */
+    x: number;
+    y: number;
 }
 
 export interface GeometrySettings {
@@ -1459,6 +1518,7 @@ mod tests {
                 amount: 0.5,
                 size: "medium".to_string(),
                 seed: Some(555),
+                ..Default::default()
             }),
             ..Default::default()
         };

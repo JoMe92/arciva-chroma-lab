@@ -232,30 +232,35 @@ mod tests {
             photo: None,
             look: Some((&red, 2)),
         };
-        let json = format!(
-            r#"{{{LIGHT},"crop":{{"rect":{{"x":0.1,"y":0,"width":0.8,"height":1}}}},
-            "look":{{"strength":0.7,"adjustments":{{{LOOK},"clarity":{{"amount":0.5}},
+        let compare = |clarity: f32| {
+            let json = format!(
+                r#"{{{LIGHT},"crop":{{"rect":{{"x":0.1,"y":0,"width":0.8,"height":1}}}},
+            "look":{{"strength":0.7,"adjustments":{{{LOOK},"clarity":{{"amount":{clarity}}},
             "sharpen":{{"amount":0.6,"radius":2,"threshold":0}},"lut":{{"intensity":0.3}},
             "grain":{{"amount":0.2,"size":"fine"}},
             "vignette":{{"amount":-0.5,"midpoint":0.3,"roundness":0.2,"feather":0.5}}}}}},
             "layers":[{{"adjustments":{{"exposure":{{"exposure":0.2}}}},
             "mask":[{{"type":"linear","from":[0.5,0.1],"to":[0.5,0.8]}}]}}]}}"#
-        );
-        let adjustments = serde_json::from_str(&json).unwrap();
-        let (preview, w, h, histogram) =
-            process_frame_internal(&data, width, height, &adjustments, luts).unwrap();
-        let (export, ew, eh) =
-            final_render_tiled(&data, width, height, &adjustments, luts).unwrap();
-        assert_eq!((w, h), (ew, eh));
+            );
+            let adjustments = serde_json::from_str(&json).unwrap();
+            let (preview, w, h, histogram) =
+                process_frame_internal(&data, width, height, &adjustments, luts).unwrap();
+            let (export, ew, eh) =
+                final_render_tiled(&data, width, height, &adjustments, luts).unwrap();
+            assert_eq!((w, h), (ew, eh));
+            assert_eq!(histogram, crate::operations::compute_histogram(&preview));
+            let mut counts = vec![0; 256];
+            for (a, b) in export.iter().zip(&preview) {
+                counts[a.abs_diff(*b) as usize] += 1;
+            }
+            counts
+        };
+        let counts = compare(0.0);
+        assert!(counts[1..].iter().all(|count| *count == 0), "{counts:?}");
         // The preview and a tile round the clarity differently, by one step in single pixels.
         // What follows can make two of it.
-        let mut counts = [0; 256];
-        for (a, b) in export.iter().zip(&preview) {
-            counts[a.abs_diff(*b) as usize] += 1;
-        }
-        let two = counts[2] as f32 / export.len() as f32;
-        let more: usize = counts[3..].iter().sum();
-        assert!(more == 0 && two < 0.001, "{:?}", &counts[..20]);
-        assert_eq!(histogram, crate::operations::compute_histogram(&preview));
+        let counts = compare(0.5);
+        let (two, more) = (counts[2], counts[3..].iter().sum::<usize>());
+        assert!(more == 0 && two * 1000 < counts[0], "{counts:?}");
     }
 }

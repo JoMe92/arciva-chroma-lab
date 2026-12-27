@@ -178,3 +178,28 @@ await client.render(null, 0, 0, {
 - Its `adjustments` are those of a layer, and `lut`, `grain` and `vignette`.
 - **Table:** the one of the look runs before the one of the photo. Both have their own place: `set_lut` for the photo, `set_look_lut` for looks. A look whose table is missing does not use the other one. In Rust, hand over `Luts { photo, look }` instead of the `Option` with the table of the photo, which still works.
 - **Grain and vignette** run where those of the photo run, with their amount times `strength`. If the photo has a `grain` or `vignette` itself, it counts instead, also with an amount of 0. Leave the field out to get that of the look.
+
+## Film grain
+
+Without `grain.profile`, the grain is simple noise whose size counts in pixels of the result. A large export then looks finer than the preview. An unknown profile gives the same simple grain.
+
+With a profile, the grain belongs to the film. The long side of the uncropped photo is that of the film, so preview, crop and export show the same grain at the same place, and a crop makes it larger. A pixel is the mean of the grain on its area. In a small preview, fine grain is therefore weak or cannot be seen, just as if the export was made smaller. Judge it at 100 %.
+
+**What the renderer has to know:**
+
+- **The whole photo, cropped by `crop`:** nothing more. The size of `data` and the crop say where each pixel is on the film. This is the case for previews, small drafts, and exports, also those that were made smaller before.
+- **Zoomed parts, cut out of a finished photo:** nothing either. They have the grain of the export because they are the export.
+- **Only a part of the photo as `data`:** `grain.photo` with the `width` and `height` of the whole, uncropped photo in pixels of this part, and the `x` and `y` of the part in it. An example is a sample at 100 %. Do not save it.
+
+```ts
+import { GRAIN_PROFILES } from '@JoMe92/quickfix-renderer/grain.js';
+
+// 400 x 400 pixels from the middle of a photo with 6000 x 4000
+await client.render(part, 400, 400, {
+  grain: { amount: 0.5, profile: 'bw-classic-400', seed, photo: { width: 6000, height: 4000, x: 2800, y: 1800 } },
+});
+```
+
+- **`seed`:** set it once for each photo. Without it, all photos have the same grain. The one of a look counts for its grain, so put the seed of the photo there when a look is applied.
+- **Time:** the first use of a profile calculates its pattern, which is kept until the worker ends. The size, roughness and format of the grain take longer to change than its amount, colors and tones.
+- **Older readers:** versions before this one need `size`. Send it along if one of them can get the adjustments.
