@@ -128,7 +128,7 @@ sequenceDiagram
 
 Only the CPU backend, which is the one in the npm package, has these.
 
-Order of all steps: repairs → distortion, geometry, crop → denoise → colors → layers, the lowest first → vignette → sharpen → grain.
+Order of all steps: repairs → distortion, geometry (corners, flips, sliders), rotation, crop → denoise → colors → layers, the lowest first → vignette → sharpen → grain.
 
 - **Positions** are fractions of the width and height of the photo before geometry and crop. **Lengths** are fractions of its long edge. A mask therefore stays on its subject when the crop changes, and fits a preview as well as the full size.
 - **`layers`**: each has its own adjustments, an opacity and a mask. A mask is a list of parts, each of which adds to, is subtracted from, or intersects with the parts before it. Without parts, the layer changes the whole photo.

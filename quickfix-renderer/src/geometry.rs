@@ -322,9 +322,36 @@ fn solve_gaussian(mut a: [[f32; 8]; 8], mut b: [f32; 8]) -> [f32; 8] {
     x
 }
 
+/// The matrix, flips and rotation in radians for the GPU backends.
+#[cfg(all(target_arch = "wasm32", any(feature = "webgl2", feature = "webgpu")))]
+pub(crate) fn shader_perspective(
+    width: u32,
+    height: u32,
+    adjustments: &crate::QuickFixAdjustments,
+) -> ([f32; 9], [bool; 2], f32) {
+    // With corners, everything is in the matrix.
+    if let Some(matrix) = crate::perspective::shader_matrix(width, height, adjustments) {
+        return (matrix, [false; 2], 0.0);
+    }
+    let geometry = adjustments.geometry.clone().unwrap_or_default();
+    let corners = calculate_distortion_state(
+        geometry.vertical.unwrap_or(0.0),
+        geometry.horizontal.unwrap_or(0.0),
+    );
+    let rotation = adjustments.crop.as_ref().and_then(|crop| crop.rotation);
+    (
+        calculate_homography_from_unit_square(&corners),
+        [
+            geometry.flip_horizontal.unwrap_or(false),
+            geometry.flip_vertical.unwrap_or(false),
+        ],
+        rotation.unwrap_or(0.0).to_radians(),
+    )
+}
+
 /// Finds out where a pixel of the finished frame comes from in the photo.
 ///
-/// Finished frame -> crop -> rotation -> perspective and flips -> lens distortion -> photo
+/// Finished frame -> crop -> rotation -> sliders -> flips -> corners -> lens distortion -> photo
 pub struct SourceMap {
     size: [f32; 2],
     /// Left and top of the crop.
@@ -333,6 +360,8 @@ pub struct SourceMap {
     perspective: Option<[f32; 9]>,
     flip: [bool; 2],
     distortion: Option<(f32, f32)>,
+    /// Then `perspective` contains the sliders, flips and corners.
+    has_corners: bool,
 }
 
 impl SourceMap {
@@ -347,13 +376,15 @@ impl SourceMap {
             .map(|degrees| (-degrees.to_radians()).sin_cos())
             .filter(|(sin, cos)| sin.abs() > 1e-6 || *cos < 0.0);
         let geometry = adjustments.geometry.as_ref();
-        let perspective = geometry.and_then(|geometry| {
+        let corners = geometry.and_then(crate::perspective::corner_matrix);
+        let sliders = geometry.and_then(|geometry| {
             let v = geometry.vertical.unwrap_or(0.0).clamp(-1.0, 1.0);
             let h = geometry.horizontal.unwrap_or(0.0).clamp(-1.0, 1.0);
             (v.abs() > 1e-5 || h.abs() > 1e-5)
                 .then(|| calculate_homography_from_unit_square(&calculate_distortion_state(v, h)))
         });
-        let flip = geometry.map_or([false; 2], |geometry| {
+        let flip = geometry.filter(|_| corners.is_none());
+        let flip = flip.map_or([false; 2], |geometry| {
             [
                 geometry.flip_horizontal.unwrap_or(false),
                 geometry.flip_vertical.unwrap_or(false),
@@ -368,9 +399,10 @@ impl SourceMap {
             size: [width as f32, height as f32],
             offset,
             rotation,
-            perspective,
+            perspective: corners.or(sliders),
             flip,
             distortion,
+            has_corners: corners.is_some(),
         }
     }
 
@@ -380,6 +412,12 @@ impl SourceMap {
             || self.perspective.is_some()
             || self.flip != [false; 2]
             || self.distortion.is_some()
+    }
+
+    /// Whether the geometry has corners. The preview then samples the photo only once, like
+    /// the export. Without them it keeps its own steps, so that older edits stay the same.
+    pub fn has_corners(&self) -> bool {
+        self.has_corners
     }
 
     /// Turns fractions of width and height into fractions of the long edge.
@@ -405,11 +443,23 @@ impl SourceMap {
         if let Some(m) = &self.perspective {
             let (px, py) = (m[0] * u + m[1] * v + m[2], m[3] * u + m[4] * v + m[5]);
             let depth = m[6] * u + m[7] * v + m[8];
-            (u, v) = if depth.abs() > 1e-6 {
-                (px / depth, py / depth)
+            if self.has_corners {
+                // Nothing of the photo lies behind the horizon.
+                if depth <= 1e-6 {
+                    return [-1.0; 2];
+                }
+                (u, v) = (px / depth, py / depth);
+                // Far outside, the lens correction would show the photo again.
+                if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                    return [u, v];
+                }
             } else {
-                (px, py)
-            };
+                (u, v) = if depth.abs() > 1e-6 {
+                    (px / depth, py / depth)
+                } else {
+                    (px, py)
+                };
+            }
         }
         if self.flip[0] {
             u = 1.0 - u;

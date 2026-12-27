@@ -1,4 +1,6 @@
-import { RendererOptions, QuickFixAdjustments, Stroke, Position } from '../pkg/quickfix_renderer';
+import {
+    RendererOptions, QuickFixAdjustments, Stroke, Position, CropRect, Guides, GuideMode, View
+} from '../pkg/quickfix_renderer';
 
 /** Plain-object options for initializing the renderer in the worker. */
 export type InitOptions = Partial<Pick<RendererOptions, 'preferredBackend' | 'maxPreviewSize'>> & {
@@ -22,6 +24,12 @@ export type WorkerMessage =
     // These use the source image and are answered with RESULT.
     | { type: 'LAYER_MASK'; payload: { requestId: number; adjustments: QuickFixAdjustments; index: number; sourceId?: string } }
     | { type: 'HEAL_SOURCE'; payload: { requestId: number; strokes: Stroke[] } }
+    | { type: 'FIND_GUIDES'; payload: { requestId: number; mode?: GuideMode; adjustments?: QuickFixAdjustments } }
+    // These need no image and are answered with RESULT.
+    | { type: 'CORNERS_FROM_GUIDES'; payload: { requestId: number; width: number; height: number; guides: Guides } }
+    | { type: 'COVERED_AREA'; payload: { requestId: number; width: number; height: number; adjustments: QuickFixAdjustments } }
+    | { type: 'LARGEST_CROP'; payload: { requestId: number; width: number; height: number; adjustments: QuickFixAdjustments; aspect?: number; inside?: CropRect } }
+    | { type: 'MAP_POINTS'; payload: { requestId: number; width: number; height: number; adjustments: QuickFixAdjustments; points: Position[]; from: View; to: View } }
     | { type: 'REFINE_MASK'; payload: { requestId: number; data: ArrayBuffer; mask: ArrayBuffer; width: number; height: number; radius: number } };
 
 /** One value from 0 to 255 for each pixel. */

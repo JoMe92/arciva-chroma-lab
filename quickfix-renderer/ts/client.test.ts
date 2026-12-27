@@ -57,6 +57,13 @@ class MockWorker implements Partial<Worker> {
                     payload: { requestId: msg.payload.requestId, value: [0.1, 0] }
                 });
                 break;
+            case 'CORNERS_FROM_GUIDES':
+            case 'MAP_POINTS':
+                this.emitMessage({
+                    type: 'RESULT',
+                    payload: { requestId: msg.payload.requestId, value: msg.payload }
+                });
+                break;
             case 'LAYER_MASK':
                 this.emitMessage({
                     type: 'ERROR',
@@ -132,6 +139,11 @@ describe('QuickFixClient', () => {
     it('answers questions about the source image', async () => {
         const strokes = [{ points: [0.5, 0.5], radius: 0.1 }];
         await expect(client.healSource(strokes)).resolves.toEqual([0.1, 0]);
+        const guides = { mode: 'both' as const, lines: [] };
+        await expect(client.cornersFromGuides(30, 20, guides)).resolves.toMatchObject({ width: 30, height: 20, guides });
+        await expect(client.mapPoints(30, 20, {}, [[0, 1]], 'result', 'upright')).resolves.toMatchObject({
+            points: [[0, 1]], from: 'result', to: 'upright'
+        });
         await expect(client.layerMask({}, 3)).rejects.toThrow('There is no such layer');
     });
 });

@@ -5,9 +5,15 @@ use wasm_bindgen::prelude::*;
 pub mod api_types;
 mod colors;
 pub mod geometry;
+pub mod guides;
+pub mod lines;
 pub mod lut_parser;
 pub mod masks;
 pub mod operations;
+pub mod perspective;
+pub mod perspective_api;
+#[cfg(test)]
+mod perspective_tests;
 pub mod renderer;
 pub mod retouch;
 pub mod shaders;
@@ -125,6 +131,10 @@ pub struct GeometrySettings {
     pub horizontal: Option<f32>,
     pub flip_vertical: Option<bool>,
     pub flip_horizontal: Option<bool>,
+    /// The places of the upright photo that become the corners of the frame: top left, top
+    /// right, bottom right, bottom left. They can lie outside of it. Corners that are
+    /// crossed or otherwise useless are ignored.
+    pub corners: Option<perspective::Corners>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -610,6 +620,14 @@ export interface GeometrySettings {
     horizontal?: number;
     flipVertical?: boolean;
     flipHorizontal?: boolean;
+    /**
+     * The places of the upright photo that become the corners of the frame: top left, top
+     * right, bottom right, bottom left. Fractions, also outside of 0 to 1. They work before
+     * the sliders, on the photo without flips. Useless ones, such as crossed ones, are ignored.
+     */
+    corners?: Corners;
+    /** How the corners were found. The renderer ignores it. */
+    guides?: Guides;
 }
 
 export interface DenoiseSettings {

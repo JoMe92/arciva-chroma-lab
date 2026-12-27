@@ -3,7 +3,7 @@
  * Manages the WASM renderer instance and handles messages from the main thread.
  */
 
-import init, { QuickFixRenderer, init_panic_hook, RendererOptions, parse_lut, ProcessOptions, find_heal_source, refine_mask } from '../pkg/quickfix_renderer';
+import init, { QuickFixRenderer, init_panic_hook, RendererOptions, parse_lut, ProcessOptions, find_heal_source, refine_mask, find_guides, corners_from_guides, covered_area, largest_crop, map_points } from '../pkg/quickfix_renderer';
 import { WorkerMessage, WorkerResponse } from './protocol';
 
 const ctx: DedicatedWorkerGlobalScope = self as any;
@@ -243,6 +243,46 @@ ctx.onmessage = async (e: MessageEvent<WorkerMessage>) => {
                 const { requestId, data, mask, width, height, radius } = msg.payload;
                 const value = refine_mask(new Uint8Array(data), new Uint8Array(mask), width, height, radius);
                 ctx.postMessage({ type: 'RESULT', payload: { requestId, value } } as WorkerResponse, [value.buffer]);
+                break;
+            }
+
+            case 'FIND_GUIDES': {
+                if (!sourceImage) throw new Error("No source image set");
+                const { requestId, mode, adjustments } = msg.payload;
+                const value = find_guides(sourceImage, sourceWidth, sourceHeight, mode, adjustments);
+                ctx.postMessage({ type: 'RESULT', payload: { requestId, value } } as WorkerResponse);
+                break;
+            }
+
+            case 'CORNERS_FROM_GUIDES': {
+                await initializeWasm();
+                const { requestId, width, height, guides } = msg.payload;
+                const value = corners_from_guides(width, height, guides);
+                ctx.postMessage({ type: 'RESULT', payload: { requestId, value } } as WorkerResponse);
+                break;
+            }
+
+            case 'COVERED_AREA': {
+                await initializeWasm();
+                const { requestId, width, height, adjustments } = msg.payload;
+                const value = covered_area(width, height, adjustments);
+                ctx.postMessage({ type: 'RESULT', payload: { requestId, value } } as WorkerResponse);
+                break;
+            }
+
+            case 'LARGEST_CROP': {
+                await initializeWasm();
+                const { requestId, width, height, adjustments, aspect, inside } = msg.payload;
+                const value = largest_crop(width, height, adjustments, aspect, inside);
+                ctx.postMessage({ type: 'RESULT', payload: { requestId, value } } as WorkerResponse);
+                break;
+            }
+
+            case 'MAP_POINTS': {
+                await initializeWasm();
+                const { requestId, width, height, adjustments, points, from, to } = msg.payload;
+                const value = map_points(width, height, adjustments, points, from, to);
+                ctx.postMessage({ type: 'RESULT', payload: { requestId, value } } as WorkerResponse);
                 break;
             }
 

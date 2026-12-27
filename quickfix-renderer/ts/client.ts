@@ -1,5 +1,7 @@
 import { InitOptions, MaskImage, WorkerMessage, WorkerResponse } from './protocol';
-import { Position, QuickFixAdjustments, Stroke } from '../pkg/quickfix_renderer';
+import {
+    CoveredArea, CropRect, GuideCorners, GuideMode, Guides, Position, QuickFixAdjustments, Stroke, View
+} from '../pkg/quickfix_renderer';
 
 /**
  * Client-side wrapper for the Quick Fix Web Worker.
@@ -226,6 +228,47 @@ export class QuickFixClient {
         radius: number
     ): Promise<Uint8Array> {
         return this.request('REFINE_MASK', { data, mask, width, height, radius }, [data, mask]);
+    }
+
+    /**
+     * Lines of a building in the source image that run together, or undefined if none are clear
+     * enough. `adjustments` are only needed for the lens correction.
+     */
+    findGuides(mode?: GuideMode, adjustments?: QuickFixAdjustments): Promise<Guides | undefined> {
+        return this.request('FIND_GUIDES', { mode, adjustments });
+    }
+
+    /** The corners for `geometry` that make lines straight, or the problem with the lines. */
+    cornersFromGuides(width: number, height: number, guides: Guides): Promise<GuideCorners> {
+        return this.request('CORNERS_FROM_GUIDES', { width, height, guides });
+    }
+
+    /** The part of the frame, before the crop, that shows the photo. */
+    coveredArea(width: number, height: number, adjustments: QuickFixAdjustments): Promise<CoveredArea> {
+        return this.request('COVERED_AREA', { width, height, adjustments });
+    }
+
+    /** The largest crop without empty corners, see `largest_crop`. */
+    largestCrop(
+        width: number,
+        height: number,
+        adjustments: QuickFixAdjustments,
+        aspect?: number,
+        inside?: CropRect
+    ): Promise<CropRect | undefined> {
+        return this.request('LARGEST_CROP', { width, height, adjustments, aspect, inside });
+    }
+
+    /** Moves points from one view of the photo to another, for example to draw lines on it. */
+    mapPoints(
+        width: number,
+        height: number,
+        adjustments: QuickFixAdjustments,
+        points: Position[],
+        from: View,
+        to: View
+    ): Promise<(Position | undefined)[]> {
+        return this.request('MAP_POINTS', { width, height, adjustments, points, from, to });
     }
 
     private request<T>(type: WorkerMessage['type'], payload: object, transfer: Transferable[] = []): Promise<T> {
