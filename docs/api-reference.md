@@ -226,8 +226,69 @@ interface GrainSettings {
 
 ```typescript
 interface GeometrySettings {
-  vertical?: number;   // Perspective correction
-  horizontal?: number; // Perspective correction
+  vertical?: number;        // -1.0 to 1.0, perspective correction by hand
+  horizontal?: number;      // -1.0 to 1.0, perspective correction by hand
+  flipVertical?: boolean;
+  flipHorizontal?: boolean;
+  corners?: Corners;        // [[x, y], …]: top left, top right, bottom right, bottom left
+  guides?: Guides;          // How the corners were found. The renderer ignores it.
+}
+```
+
+`corners` are the places of the upright photo that become the corners of the frame, as fractions that can lie outside of 0 to 1. `[[0, 0], [1, 0], [1, 1], [0, 1]]` changes nothing.
+
+- **Order**: photo → repairs → lens distortion → `corners` → flips → `vertical` and `horizontal` → rotation → crop. A flip therefore mirrors a photo that is already straight, and corners stay valid when it changes.
+- **Useless corners** are ignored: crossed, mirrored or dented ones, those that are nearly a line, that lie further than 4 times the size of the photo away, or where one side would be enlarged more than 20 times as much as another.
+- **Empty parts** of the frame are transparent: `(0, 0, 0, 0)`. Preview and export are the same, pixel by pixel. Without corners, an older preview with a *rotation* repeats the pixels at the edge instead, while the export is transparent there. This stays, so that saved edits look the same.
+
+---
+
+### Straightening buildings
+
+These functions need no renderer. In Rust, they are in the modules `guides`, `lines` and `perspective`, and the client has them as `cornersFromGuides`, `coveredArea`, `largestCrop`, `mapPoints` and `findGuides`. `width` and `height` are those of the photo; only their ratio matters, apart from rounding.
+
+There are four views of a photo, and positions are fractions of the width and height in each of them:
+
+| View | What it shows | Who uses it |
+| --- | --- | --- |
+| `photo` | As it was taken | masks, repairs |
+| `upright` | After the lens correction | `guides`, `corners` |
+| `frame` | After perspective, flips and rotation | `crop.rect`, `covered_area` |
+| `result` | After the crop | the finished picture |
+
+#### `corners_from_guides(width, height, guides): { corners } | { problem }`
+
+The corners that make lines straight. `guides.mode` says which lines count: `vertical`, `horizontal`, or `both` (`auto` is the same for lines that were found). It needs two lines, also one of each direction, and takes any further ones into account.
+
+- `strength` from 0 to 1.2: 1 is straight. `aspect` from -1 (twice as wide) to 1 (twice as tall).
+- The function turns a virtual camera, so buildings keep their shape. With two lines in both directions the focal length follows from the lines, otherwise it is that of a usual wide-angle lens.
+- `problem` is `tooFewLines`, `lineTooShort`, `linesTooClose` (they lie on each other), `linesDisagree` (three or four lines that no perspective makes straight) or `tooStrong`. Keep the last corners then.
+
+#### `covered_area(width, height, adjustments): CoveredArea`
+
+The `polygon` of the frame that shows the photo, its `share` of the frame, and whether the frame is `complete`. It takes sliders, corners, flips, rotation and lens distortion into account, but not the crop.
+
+#### `largest_crop(width, height, adjustments, aspect?, inside?): CropRect | undefined`
+
+The largest `crop.rect` without empty corners for the rotation in `adjustments`. `aspect` is width / height in pixels, by default that of `inside` or of the photo. `inside` is the crop that is wished for: the result lies inside of it, close to its middle, and is the same if it already fits. Ask with the crop that the user chose and not with the last answer, or the crop only ever becomes smaller.
+
+#### `map_points(width, height, adjustments, points, from, to): (Position | undefined)[]`
+
+Moves points from one view to another, for example a line that was drawn on the finished picture (`result`) to the one that is saved (`upright`). Points that do not exist in the other view, such as those behind the horizon, are `undefined`.
+
+#### `find_guides(data, width, height, mode?, adjustments?): Guides | undefined`
+
+Finds lines of buildings that run together in an RGBA photo without adjustments. It returns two lines for each direction that is clear enough, ready for `corners_from_guides`, or `undefined` if there are none. `adjustments` are only needed for the lens distortion. A preview of about 1000 pixels is enough.
+
+```ts
+const guides = await client.findGuides('auto');
+if (guides) {
+  const { corners } = await client.cornersFromGuides(width, height, guides);
+  if (corners) {
+    adjustments.geometry = { ...adjustments.geometry, corners, guides };
+    const rect = await client.largestCrop(width, height, adjustments, undefined, chosenRect);
+    adjustments.crop = { ...adjustments.crop, rect };
+  }
 }
 ```
 

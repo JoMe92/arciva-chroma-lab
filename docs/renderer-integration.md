@@ -128,7 +128,7 @@ sequenceDiagram
 
 Only the CPU backend, which is the one in the npm package, has these.
 
-Order of all steps: repairs → distortion, geometry, crop → denoise → colors → look → LUT of the photo → layers, the lowest first → vignette → sharpen → grain.
+Order of all steps: repairs → distortion, geometry (corners, flips, sliders), rotation, crop → denoise → colors → look → LUT of the photo → layers, the lowest first → vignette → sharpen → grain.
 
 - **Positions** are fractions of the width and height of the photo before geometry and crop. **Lengths** are fractions of its long edge. A mask therefore stays on its subject when the crop changes, and fits a preview as well as the full size.
 - **`layers`**: each has its own adjustments, an opacity and a mask. A mask is a list of parts, each of which adds to, is subtracted from, or intersects with the parts before it. Without parts, the layer changes the whole photo.
@@ -189,7 +189,7 @@ With a profile, the grain belongs to the film. The long side of the uncropped ph
 
 - **The whole photo, cropped by `crop`:** nothing more. The size of `data` and the crop say where each pixel is on the film. This is the case for previews, small drafts, and exports, also those that were made smaller before.
 - **Zoomed parts, cut out of a finished photo:** nothing either. They have the grain of the export because they are the export.
-- **Only a part of the photo as `data`:** `grain.photo` with the `width` and `height` of the whole, uncropped photo in pixels of this part, and the `x` and `y` of the part in it. An example is a sample at 100 %. Do not save it.
+- **Only a part of the photo as `data`:** `grain.photo` with the `width` and `height` of the whole, uncropped photo in pixels of this part, and the `x` and `y` of the part in it. An example is a sample at 100 %. Do not save it. This only works without perspective, rotation and lens distortion, which need other parts of the photo. With them, hand over the whole photo and make the sample with a small `crop.rect`: it is the same as this place of the export, apart from the vignette and from clarity, texture and defringe, which depend on the size of the frame.
 
 ```ts
 import { GRAIN_PROFILES } from '@JoMe92/quickfix-renderer/grain.js';

@@ -89,6 +89,13 @@ fn has_geometry(adjustments: &QuickFixAdjustments) -> bool {
 
 /// Steps 0 to 2: lens distortion, perspective, rotation and crop.
 fn apply_geometry_steps(source: &RgbaImage, adjustments: &QuickFixAdjustments) -> RgbaImage {
+    let (width, height) = source.dimensions();
+    let map = SourceMap::new(width, height, adjustments);
+    if map.has_corners() {
+        let crop = adjustments.crop.as_ref();
+        let (_, _, w, h) = crop.map_or((0, 0, width, height), |c| crop_region(width, height, c));
+        return RgbaImage::from_fn(w, h, |x, y| sample_photo(source, &map, x as i32, y as i32));
+    }
     let mut img: Option<RgbaImage> = None;
     if let Some(distortion) = &adjustments.distortion {
         img = Some(apply_lens_distortion(source, distortion));
@@ -699,15 +706,8 @@ pub fn final_render_with_images<'a>(
                     continue;
                 }
 
-                let [u, v] = map.position(global_out_x, global_out_y);
-                let final_px = if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
-                    Rgba([0, 0, 0, 0])
-                } else {
-                    let (x, y) = (u * source_width as f32, v * source_height as f32);
-                    sample_bicubic(&source_img, x, y)
-                };
-
-                tile_buffer.put_pixel(tx as u32, ty as u32, final_px);
+                let pixel = sample_photo(&source_img, &map, global_out_x, global_out_y);
+                tile_buffer.put_pixel(tx as u32, ty as u32, pixel);
             }
         }
 
@@ -817,6 +817,16 @@ fn get_pixel_clamped(img: &RgbaImage, x: i32, y: i32) -> Rgba<u8> {
     let x = x.max(0).min(w - 1);
     let y = y.max(0).min(h - 1);
     *img.get_pixel(x as u32, y as u32)
+}
+
+/// The pixel of the finished frame at `x`, `y`, which is transparent outside of the photo.
+#[inline]
+fn sample_photo(photo: &RgbaImage, map: &SourceMap, x: i32, y: i32) -> Rgba<u8> {
+    let [u, v] = map.position(x, y);
+    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+        return Rgba([0, 0, 0, 0]);
+    }
+    sample_bicubic(photo, u * photo.width() as f32, v * photo.height() as f32)
 }
 
 /// Catmull-Rom weights of the four samples around fraction `t`.

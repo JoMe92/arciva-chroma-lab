@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![CI](https://github.com/JoMe92/arciva-chroma-lab/actions/workflows/quality-checks.yml/badge.svg)](https://github.com/JoMe92/arciva-chroma-lab/actions/workflows/quality-checks.yml)
 
-A standalone Rust/WASM renderer for image adjustments (Geometry, Crop, Rotate, Exposure, Color, Grain).
+A standalone Rust/WASM renderer for image adjustments (Perspective, Crop, Rotate, Exposure, Color, Grain).
 
 ## Prerequisites
 
@@ -48,6 +48,8 @@ cargo run --release --example bench_effects
 cargo build --release --example bench_effects --target wasm32-wasip1
 node scripts/run-wasi.mjs target/wasm32-wasip1/release/examples/bench_effects.wasm
 ```
+
+`bench_perspective` times the functions for [straightening buildings](docs/api-reference.md#straightening-buildings) and previews with corners in the same way.
 
 The WASM build uses SIMD, which all current browsers support (Safari since 16.4).
 

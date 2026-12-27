@@ -563,56 +563,12 @@ impl WebGlRenderer {
         gl.uniform_1_i32(loc("u_lut").as_ref(), 2);
         gl.uniform_1_i32(loc("u_curves").as_ref(), 3);
 
-        let vertical = settings
-            .geometry
-            .as_ref()
-            .and_then(|g| g.vertical)
-            .unwrap_or(0.0);
-        let horizontal = settings
-            .geometry
-            .as_ref()
-            .and_then(|g| g.horizontal)
-            .unwrap_or(0.0);
-
-        let corners = crate::geometry::calculate_distortion_state(vertical, horizontal);
-        let matrix = crate::geometry::calculate_homography_from_unit_square(&corners);
-
+        let (matrix, flip, rotation) = crate::geometry::shader_perspective(width, height, settings);
         gl.uniform_matrix_3_f32_slice(loc("u_homography_matrix").as_ref(), false, &matrix);
-        gl.uniform_1_f32(
-            loc("u_flip_vertical").as_ref(),
-            if settings
-                .geometry
-                .as_ref()
-                .and_then(|g| g.flip_vertical)
-                .unwrap_or(false)
-            {
-                1.0
-            } else {
-                0.0
-            },
-        );
-        gl.uniform_1_f32(
-            loc("u_flip_horizontal").as_ref(),
-            if settings
-                .geometry
-                .as_ref()
-                .and_then(|g| g.flip_horizontal)
-                .unwrap_or(false)
-            {
-                1.0
-            } else {
-                0.0
-            },
-        );
-        gl.uniform_1_f32(
-            loc("u_crop_rotation").as_ref(),
-            settings
-                .crop
-                .as_ref()
-                .and_then(|c| c.rotation)
-                .unwrap_or(0.0)
-                .to_radians(),
-        );
+        let number = |on: bool| if on { 1.0 } else { 0.0 };
+        gl.uniform_1_f32(loc("u_flip_horizontal").as_ref(), number(flip[0]));
+        gl.uniform_1_f32(loc("u_flip_vertical").as_ref(), number(flip[1]));
+        gl.uniform_1_f32(loc("u_crop_rotation").as_ref(), rotation);
         gl.uniform_1_f32(
             loc("u_crop_aspect").as_ref(),
             settings
