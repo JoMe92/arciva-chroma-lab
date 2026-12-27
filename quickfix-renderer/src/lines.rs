@@ -129,7 +129,7 @@ fn straight_pieces(image: &Gray) -> Vec<Piece> {
     // 22.5 degrees
     const SAME_DIRECTION: f32 = 0.924;
     let (w, h) = (image.width, image.height);
-    let shortest = (w.max(h) as f64 * 0.045).max(16.0);
+    let shortest = (w.max(h) as f64 * 0.03).max(16.0);
     // The direction of the edge at each pixel, or 0 without one.
     let mut edges = vec![[0.0f32; 2]; w * h];
     let mut order: Vec<(u8, u32)> = Vec::new();

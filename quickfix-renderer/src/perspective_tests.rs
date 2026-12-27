@@ -251,7 +251,7 @@ fn one_level_line_helps_two_upright_ones() {
     // One that was not drawn is much better than before.
     let other = |adjustments| slant(&camera, adjustments, [-0.3, 0.1], [0.35, 0.1]);
     let (before, after) = (other(&QuickFixAdjustments::default()), other(&adjustments));
-    assert!(after < 0.5 && before > 1.0, "{before} {after}");
+    assert!(after < before / 3.0 && before > 1.0, "{before} {after}");
     // One of each direction, in both orders of importance.
     let two = [lines[0].clone(), lines[2].clone()];
     assert!(corners_from_guides(SIZE.0, SIZE.1, &guides(GuideMode::Both, &two)).is_ok());

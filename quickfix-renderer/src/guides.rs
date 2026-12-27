@@ -205,7 +205,7 @@ fn correct(upright: &[Segment], level: &[Segment]) -> Result<Correction, GuidePr
     // closer they are to parallel lines, the less, and the usual one counts instead.
     let mut square = FOCAL_LENGTH * FOCAL_LENGTH;
     if let (Some(up), Some(across)) = (up, across) {
-        const DOUBT: f64 = 1e-3;
+        const DOUBT: f64 = 3e-4;
         let slant = up[2] * across[2];
         square = (DOUBT * square - (up[0] * across[0] + up[1] * across[1]) * slant)
             / (DOUBT + slant * slant);

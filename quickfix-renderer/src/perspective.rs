@@ -460,8 +460,9 @@ pub fn largest_crop(
     if covered.len() < 3 {
         return None;
     }
-    // A little less, since a crop is rounded to whole pixels. The frame needs no such edge.
-    let margin = 1e-3 * w.max(h);
+    // A little less, since rounding a crop to whole pixels moves its edges by up to half a
+    // pixel. The frame needs no such margin.
+    let margin = (1e-3 * w.max(h)).max(0.6);
     let limits: Vec<(Point, f64)> = sides(&covered)
         .into_iter()
         .filter(|(normal, limit)| {
