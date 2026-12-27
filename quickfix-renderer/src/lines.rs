@@ -183,8 +183,8 @@ fn straight_pieces(image: &Gray) -> Vec<Piece> {
             next += 1;
             // No edges touch the border, so all neighbours exist.
             for row in [index - w, index, index + w] {
-                for neighbour in row - 1..=row + 1 {
-                    let edge = edges[neighbour];
+                for (offset, place) in edges[row - 1..=row + 1].iter_mut().enumerate() {
+                    let edge = *place;
                     let along = edge[0] * sum[0] + edge[1] * sum[1];
                     // Pixels without an edge give 0, and those used before as well.
                     if along <= 0.0
@@ -193,9 +193,9 @@ fn straight_pieces(image: &Gray) -> Vec<Piece> {
                     {
                         continue;
                     }
-                    edges[neighbour] = [0.0; 2];
+                    *place = [0.0; 2];
                     sum = [sum[0] + edge[0], sum[1] + edge[1]];
-                    region.push(neighbour as u32);
+                    region.push((row - 1 + offset) as u32);
                 }
             }
         }
@@ -280,6 +280,51 @@ fn middle(piece: &Piece) -> [f64; 2] {
     [0, 1].map(|axis| (piece.from[axis] + piece.to[axis]) / 2.0)
 }
 
+/// Where a line from the middle of a piece to `meeting` crosses the middle of the photo.
+fn crossing(piece: &Piece, meeting: [f64; 3], main: usize) -> f64 {
+    let middle = middle(piece);
+    let to = [0, 1].map(|axis| meeting[axis] - middle[axis] * meeting[2]);
+    middle[1 - main] - middle[main] * to[1 - main] / to[main]
+}
+
+/// Lines through all pieces that continue each other, like the edges of a row of windows,
+/// and their weights. A long line has a much more exact direction than its pieces.
+fn joined(pieces: &[&Piece], meeting: [f64; 3], main: usize) -> Vec<([f64; 3], f64)> {
+    const SAME_LINE: f64 = 0.003;
+    let mut places: Vec<(f64, &Piece)> = pieces
+        .iter()
+        .map(|piece| (crossing(piece, meeting, main), *piece))
+        .collect();
+    places.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut lines = Vec::new();
+    let mut rest = places.as_slice();
+    while let Some((first, _)) = rest.first() {
+        let count = rest.partition_point(|(place, _)| place - first < SAME_LINE);
+        let (group, others) = rest.split_at(count);
+        rest = others;
+        // The axis of all ends, where longer pieces count more.
+        let ends = || {
+            group
+                .iter()
+                .flat_map(|(_, piece)| [(piece.from, piece.length), (piece.to, piece.length)])
+        };
+        let total: f64 = ends().map(|(_, weight)| weight).sum();
+        let [x, y] =
+            [0, 1].map(|axis| ends().map(|(end, weight)| end[axis] * weight).sum::<f64>() / total);
+        let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+        for (end, weight) in ends() {
+            let (dx, dy) = (end[0] - x, end[1] - y);
+            xx += weight * dx * dx;
+            xy += weight * dx * dy;
+            yy += weight * dy * dy;
+        }
+        let (sin, cos) = (0.5 * (2.0 * xy).atan2(xx - yy)).sin_cos();
+        let line = line_through([[x - cos, y - sin], [x + cos, y + sin]]);
+        lines.push((line, xx + yy));
+    }
+    lines
+}
+
 /// Two lines that lead to the point where most lines of a direction meet.
 fn meeting_lines(
     pieces: &[Piece],
@@ -338,7 +383,8 @@ fn meeting_lines(
         return None;
     }
     let mut agreeing: Vec<&Piece> = Vec::new();
-    for _ in 0..3 {
+    // Each round joins more pieces, as the point becomes more exact.
+    for _ in 0..5 {
         agreeing = candidates
             .iter()
             .filter(|piece| miss(piece, meeting) < TOLERANCE)
@@ -346,10 +392,7 @@ fn meeting_lines(
         if agreeing.len() < FEWEST_LINES {
             return None;
         }
-        let weighted = agreeing
-            .iter()
-            .map(|piece| (line(piece), piece.length * piece.length));
-        meeting = meeting_point(weighted).0;
+        meeting = meeting_point(joined(&agreeing, meeting, main).into_iter()).0;
     }
     if !plausible(meeting) {
         return None;
@@ -360,11 +403,7 @@ fn meeting_lines(
     // Where the lines cross the middle of the photo. Both edges of a beam are one line.
     let mut places: Vec<f64> = agreeing
         .iter()
-        .map(|piece| {
-            let middle = middle(piece);
-            let to = [0, 1].map(|axis| meeting[axis] - middle[axis] * meeting[2]);
-            middle[other] - middle[main] * to[other] / to[main]
-        })
+        .map(|piece| crossing(piece, meeting, main))
         .collect();
     places.sort_by(f64::total_cmp);
     let spread = places[places.len() - 1] - places[0];

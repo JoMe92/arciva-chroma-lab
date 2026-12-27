@@ -153,7 +153,7 @@ pub(crate) fn corner_matrix(geometry: &GeometrySettings) -> Option<[f32; 9]> {
 }
 
 /// The same with the rotation of the crop, by columns as shaders expect it.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[cfg(all(target_arch = "wasm32", any(feature = "webgl2", feature = "webgpu")))]
 pub(crate) fn shader_matrix(
     width: u32,
     height: u32,

@@ -804,7 +804,7 @@ fn points_and_pixels_agree() {
 
 #[test]
 fn found_lines_make_a_building_straight() {
-    let mut worst = 0.0f64;
+    let mut errors = Vec::new();
     for (up, side, roll) in [
         (18.0, 0.0, 0.0),
         (12.0, 14.0, 1.5),
@@ -824,10 +824,18 @@ fn found_lines_make_a_building_straight() {
         assert_eq!(found.lines.len(), 4, "{camera:?}");
         let corners = corners_from_guides(SIZE.0, SIZE.1, &found).unwrap();
         for [from, to] in UPRIGHT.into_iter().chain(LEVEL) {
-            worst = worst.max(slant(&camera, &with_corners(corners), from, to));
+            errors.push((
+                slant(&camera, &with_corners(corners), from, to),
+                up,
+                side,
+                roll,
+                from,
+                to,
+            ));
         }
     }
-    assert!(worst < 0.3, "{worst}");
+    errors.sort_by(|a, b| b.0.total_cmp(&a.0));
+    assert!(errors[0].0 < 0.3, "{:?}", &errors[..8]);
 }
 
 #[test]
