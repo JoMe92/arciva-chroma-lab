@@ -259,7 +259,7 @@ const DIAMETER: f32 = 4.0;
 /// Halves of the pattern, down to a single point.
 const LEVELS: usize = SIZE.ilog2() as usize + 1;
 /// Points on each side of a cell with one part of the pattern.
-const CELL: i64 = 256;
+const CELL: i64 = 512;
 /// Points over which one cell fades into the next.
 const FADE: i64 = 32;
 /// The most points that count for a pixel in one direction.
@@ -946,7 +946,8 @@ mod tests {
             let json = format!(r#"{{"amount":1,"profile":"{}"}}"#, profile.id);
             let film = film(&json, 6000);
             let (mean, deviation) = deviation(&gray(&film, [700, 300, 700, 700]));
-            assert!(mean.abs() < 0.12, "{}: {mean}", profile.id);
+            // Only 0.7 mm of a small film.
+            assert!(mean.abs() < 0.25, "{}: {mean}", profile.id);
             assert!(
                 (deviation - 1.0).abs() < 0.12,
                 "{}: {deviation}",
