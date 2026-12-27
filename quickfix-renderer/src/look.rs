@@ -232,11 +232,11 @@ mod tests {
             photo: None,
             look: Some((&red, 2)),
         };
-        let compare = |clarity: f32| {
+        let compare = |sharpen: f32| {
             let json = format!(
                 r#"{{{LIGHT},"crop":{{"rect":{{"x":0.1,"y":0,"width":0.8,"height":1}}}},
-            "look":{{"strength":0.7,"adjustments":{{{LOOK},"clarity":{{"amount":{clarity}}},
-            "sharpen":{{"amount":0.6,"radius":2,"threshold":0}},"lut":{{"intensity":0.3}},
+            "look":{{"strength":0.7,"adjustments":{{{LOOK},"clarity":{{"amount":0.5}},
+            "sharpen":{{"amount":{sharpen},"radius":2,"threshold":0}},"lut":{{"intensity":0.3}},
             "grain":{{"amount":0.2,"size":"fine"}},
             "vignette":{{"amount":-0.5,"midpoint":0.3,"roundness":0.2,"feather":0.5}}}}}},
             "layers":[{{"adjustments":{{"exposure":{{"exposure":0.2}}}},
@@ -256,11 +256,15 @@ mod tests {
             counts
         };
         let counts = compare(0.0);
-        assert!(counts[1..].iter().all(|count| *count == 0), "{counts:?}");
-        // The preview and a tile round the clarity differently, by one step in single pixels.
-        // What follows can make two of it.
-        let counts = compare(0.5);
+        assert!(
+            counts[1..].iter().all(|count| *count == 0),
+            "{:?}",
+            &counts[..9]
+        );
+        // At the edge of the photo, sharpening looks at fewer pixels in a preview, while a
+        // tile repeats the last ones. That can make a small difference.
+        let counts = compare(0.6);
         let (two, more) = (counts[2], counts[3..].iter().sum::<usize>());
-        assert!(more == 0 && two * 1000 < counts[0], "{counts:?}");
+        assert!(more == 0 && two * 1000 < counts[0], "{:?}", &counts[..9]);
     }
 }

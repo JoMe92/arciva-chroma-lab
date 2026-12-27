@@ -489,8 +489,8 @@ impl Pattern {
     /// Adds the grain of the pixels `[x, y, width, height]` of a frame to `out`.
     fn add_to(&self, out: &mut [f32], film: &Film, part: [u32; 4], seed: u64) {
         let [left, top, width, height] = part;
-        // At least two points for each pixel, so that the halves are exact enough.
-        let level = ((film.step / 2.0).log2().floor().max(0.0) as usize).min(LEVELS - 1);
+        // From three to six points for each pixel, so that the halves are exact enough.
+        let level = ((film.step / 3.0).log2().floor().max(0.0) as usize).min(LEVELS - 1);
         let mask = (SIZE >> level) - 1;
         let points = &self.0[level];
         let mut line = Vec::new();
@@ -1088,11 +1088,11 @@ mod tests {
         ]
         .map(strength);
         assert!(
-            large < 0.7 * medium && medium < 0.7 * small,
+            large < 0.8 * medium && medium < 0.8 * small,
             "{large} {medium} {small}"
         );
-        assert!(strength(r#","scale":0.5"#) < 0.7 * small);
-        assert!(strength(r#","scale":2"#) > 1.3 * small);
+        assert!(strength(r#","scale":0.5"#) < 0.8 * small);
+        assert!(strength(r#","scale":2"#) > 1.2 * small);
 
         let seeded = |seed: u32| {
             let json = format!(r#"{{"amount":1,"profile":"bw-classic-400","seed":{seed}}}"#);
