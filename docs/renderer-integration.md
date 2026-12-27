@@ -128,7 +128,7 @@ sequenceDiagram
 
 Only the CPU backend, which is the one in the npm package, has these.
 
-Order of all steps: repairs → distortion, geometry, crop → denoise → colors → layers, the lowest first → vignette → sharpen → grain.
+Order of all steps: repairs → distortion, geometry, crop → denoise → colors → look → LUT of the photo → layers, the lowest first → vignette → sharpen → grain.
 
 - **Positions** are fractions of the width and height of the photo before geometry and crop. **Lengths** are fractions of its long edge. A mask therefore stays on its subject when the crop changes, and fits a preview as well as the full size.
 - **`layers`**: each has its own adjustments, an opacity and a mask. A mask is a list of parts, each of which adds to, is subtracted from, or intersects with the parts before it. Without parts, the layer changes the whole photo.
@@ -153,3 +153,28 @@ await client.render(null, 0, 0, {
   ],
 });
 ```
+
+## Looks
+
+`look` is a step of its own with a copy of the values, so all sliders of the photo stay free.
+
+```ts
+client.uploadLookLut(cubeFile, 'cube', 'evening'); // only if the look has a table
+await client.render(null, 0, 0, {
+  exposure: { exposure: 0.3 },
+  look: {
+    id: 'evening', name: 'Evening', // only for the interface
+    strength: 0.8,
+    adjustments: {
+      splitToning: { shadowHue: 220, shadowSat: 0.3, highlightHue: 40, highlightSat: 0.2, balance: 0 },
+      lut: { intensity: 1, externalId: 'evening' },
+      vignette: { amount: -0.3, midpoint: 0.4, roundness: 0, feather: 0.6 },
+    },
+  },
+});
+```
+
+- It works on the result of the light and color of the photo and is mixed with it by `strength`, from 0 to 1. With 0, no pixel changes.
+- Its `adjustments` are those of a layer, and `lut`, `grain` and `vignette`.
+- **Table:** the one of the look runs before the one of the photo. Both have their own place: `set_lut` for the photo, `set_look_lut` for looks. A look whose table is missing does not use the other one. In Rust, hand over `Luts { photo, look }` instead of the `Option` with the table of the photo, which still works.
+- **Grain and vignette** run where those of the photo run, with their amount times `strength`. If the photo has a `grain` or `vignette` itself, it counts instead, also with an amount of 0. Leave the field out to get that of the look.

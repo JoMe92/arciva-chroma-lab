@@ -77,6 +77,14 @@ Helper method to render directly to an HTML Canvas element.
   - Same as `process_frame`, but takes a `canvas` element instead of returning data.
 - **Returns**: Promise resolving when rendering is complete.
 
+#### `set_lut(lut: LutResult, id?: string): Promise<void>`
+
+Keeps a color table for `lut` of the photo. `lut.externalId` names one; without it, the last one counts.
+
+#### `set_look_lut(lut: LutResult | null, id?: string): void`
+
+The same for the `lut` of looks, in a place of its own. `null` forgets the table with this id, or all of them. `QuickFixClient` has `uploadLookLut` and `removeLookLut`.
+
 #### `get backend(): string`
 
 Returns the name of the currently active backend: `"webgpu"`, `"webgl2"`, or `"cpu"`.
@@ -119,6 +127,7 @@ interface QuickFixAdjustments {
   texture?: TextureSettings;
   defringe?: DefringeSettings;
   negative?: NegativeSettings;
+  look?: LookSettings;
   // and others, see the types of the package
 }
 ```
@@ -176,6 +185,19 @@ interface ColorSettings {
   vibrance?: number;    // -1.0 to 1.0, changes pale colors more than strong ones
 }
 ```
+
+#### `LookSettings`
+
+```typescript
+interface LookSettings {
+  id?: string;                   // Only for the interface
+  name?: string;                 // Only for the interface
+  strength?: number;             // 0.0 to 1.0, 1.0 by default
+  adjustments?: LookAdjustments; // Those of a layer, and lut, grain and vignette
+}
+```
+
+See [Looks](renderer-integration.md#looks).
 
 #### `GrainSettings`
 

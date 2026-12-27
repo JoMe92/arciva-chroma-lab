@@ -85,6 +85,13 @@ ctx.onmessage = async (e: MessageEvent<WorkerMessage>) => {
                 }
                 break;
 
+            case 'SET_LOOK_LUT': {
+                if (!renderer) throw new Error("Renderer not initialized");
+                const { content, extension, id } = msg.payload;
+                renderer.set_look_lut(content === undefined ? null : parse_lut(content, extension ?? 'cube'), id);
+                break;
+            }
+
             case 'FINAL_RENDER':
                 if (!renderer) throw new Error("Renderer not initialized");
 

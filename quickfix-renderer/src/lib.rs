@@ -5,6 +5,7 @@ use wasm_bindgen::prelude::*;
 pub mod api_types;
 mod colors;
 pub mod geometry;
+pub mod look;
 pub mod lut_parser;
 pub mod masks;
 pub mod operations;
@@ -413,6 +414,9 @@ pub struct QuickFixAdjustments {
     /// Turns the scan of a negative into a photo, before all other tones and colors.
     pub negative: Option<NegativeSettings>,
 
+    /// A step between all of these and the layers.
+    pub look: Option<look::LookSettings>,
+
     /// Repairs of single places, applied before everything else.
     pub retouch: Option<Vec<retouch::Retouch>>,
     /// Adjustments of parts of the photo, the lowest layer first.
@@ -563,6 +567,12 @@ export class QuickFixRenderer {
   render_to_canvas(data: Uint8Array, width: number, height: number, adjustments: QuickFixAdjustments, canvas: HTMLCanvasElement): Promise<void>;
   final_render(data: Uint8Array, width: number, height: number, adjustments: QuickFixAdjustments): Promise<FrameResult>;
   set_lut(lut: LutResult, id?: string): Promise<void>;
+  /**
+   * Keeps the table of a look, beside those of `set_lut`. A look uses the one that its
+   * `lut.externalId` names, or the last one if it names none. `null` forgets the table
+   * with this id, or all of them.
+   */
+  set_look_lut(lut: LutResult | null, id?: string): void;
   /** Keeps an RGBA image that masks and patches can refer to by its name. */
   set_image(name: string, data: Uint8Array, width: number, height: number): void;
   remove_image(name: string): void;
@@ -800,6 +810,7 @@ export interface QuickFixAdjustments {
     defringe?: DefringeSettings;
     /** Turns the scan of a negative into a photo, before all other tones and colors. */
     negative?: NegativeSettings;
+    look?: LookSettings;
     /** Repairs of single places, applied before everything else. */
     retouch?: Retouch[];
     /** Adjustments of parts of the photo, the lowest layer first. At most 16. */
@@ -841,6 +852,22 @@ export type MaskPart = MaskShape & { op?: "add" | "subtract" | "intersect"; inve
 export type LayerAdjustments = Pick<QuickFixAdjustments,
     "exposure" | "color" | "curves" | "hsl" | "splitToning" | "dehaze" | "clarity" | "sharpen" |
     "levels" | "colorGrading" | "blackWhite" | "pointColors" | "texture">;
+
+/** The table of its `lut` comes from `set_look_lut`. */
+export type LookAdjustments = LayerAdjustments & Pick<QuickFixAdjustments, "lut" | "grain" | "vignette">;
+
+/**
+ * A step after the light and color of the photo and before its `lut` and layers.
+ * The `grain` and `vignette` of the look only count if the photo has none itself.
+ */
+export interface LookSettings {
+    /** Only for the interface, like `name`. */
+    id?: string;
+    name?: string;
+    /** From 0 to 1, which is the default. */
+    strength?: number;
+    adjustments?: LookAdjustments;
+}
 
 export interface Layer {
     enabled?: boolean;
@@ -968,10 +995,26 @@ pub fn process_frame_sync(
     })
 }
 
+type LutStore = std::collections::HashMap<String, (Vec<f32>, u32)>;
+
+/// The table that the settings name, or the active one if they name none.
+fn find_lut<'a>(
+    luts: &'a LutStore,
+    active: &Option<String>,
+    settings: Option<&Lut3DSettings>,
+) -> Option<look::Lut<'a>> {
+    let named = settings.and_then(|lut| lut.external_id.as_deref());
+    let (data, size) = luts.get(named.or(active.as_deref())?)?;
+    Some((data.as_slice(), *size))
+}
+
 // CPU Renderer wrapper to fit Renderer trait
+#[derive(Default)]
 struct CpuRenderer {
-    luts: std::collections::HashMap<String, (Vec<f32>, u32)>,
+    luts: LutStore,
     active_lut: Option<String>,
+    look_luts: LutStore,
+    active_look_lut: Option<String>,
     pipeline: operations::PreviewPipeline,
 }
 
@@ -995,6 +1038,30 @@ impl Renderer for CpuRenderer {
         Ok(())
     }
 
+    fn set_look_lut(
+        &mut self,
+        id: Option<&str>,
+        lut: Option<(Vec<f32>, u32)>,
+    ) -> Result<(), RendererError> {
+        match (lut, id) {
+            (Some(lut), id) => {
+                let id = id.unwrap_or("default").to_string();
+                self.look_luts.insert(id.clone(), lut);
+                self.active_look_lut = Some(id);
+            }
+            (None, Some(id)) => {
+                self.look_luts.remove(id);
+            }
+            (None, None) => self.look_luts.clear(),
+        }
+        Ok(())
+    }
+
+    fn look_lut(&self, settings: &QuickFixAdjustments) -> Option<look::Lut<'_>> {
+        let lut = settings.look.as_ref()?.adjustments.lut.as_ref()?;
+        find_lut(&self.look_luts, &self.active_look_lut, Some(lut))
+    }
+
     fn pipeline(&mut self) -> Option<&mut operations::PreviewPipeline> {
         Some(&mut self.pipeline)
     }
@@ -1007,21 +1074,17 @@ impl Renderer for CpuRenderer {
         settings: &QuickFixAdjustments,
         _source_id: Option<&str>,
     ) -> Result<RenderedFrame, RendererError> {
-        // Pass LUT data if available
-        // First check settings for ID
-        let lut_id = settings
-            .lut
-            .as_ref()
-            .and_then(|l| l.external_id.as_deref())
-            .or(self.active_lut.as_deref());
-
-        let lut_ref = lut_id
-            .and_then(|id| self.luts.get(id))
-            .map(|(d, s)| (d.as_slice(), *s));
+        let photo = find_lut(&self.luts, &self.active_lut, settings.lut.as_ref());
+        // Not `self.look_lut`, which would borrow the pipeline as well.
+        let look_settings = settings.look.as_ref();
+        let look = look_settings
+            .and_then(|look| look.adjustments.lut.as_ref())
+            .and_then(|lut| find_lut(&self.look_luts, &self.active_look_lut, Some(lut)));
+        let luts = look::Luts { photo, look };
 
         let (data, width, height, histogram) = self
             .pipeline
-            .process(data, width, height, settings, lut_ref)
+            .process(data, width, height, settings, luts)
             .map_err(RendererError::RenderFailed)?;
         Ok(RenderedFrame {
             data,
@@ -1039,77 +1102,8 @@ impl Renderer for CpuRenderer {
         canvas: &web_sys::HtmlCanvasElement,
         _source_id: Option<&str>,
     ) -> Result<(), RendererError> {
-        if let Some(lut_settings) = &settings.lut {
-            if let Some(id) = &lut_settings.external_id {
-                let lut_ref = self.luts.get(id).map(|(d, s)| (d.as_slice(), *s));
-
-                let (res, w, h, _) = self
-                    .pipeline
-                    .process(data, width, height, settings, lut_ref)
-                    .map_err(RendererError::RenderFailed)?;
-                // Copy canvas stuff...
-                if canvas.width() != w || canvas.height() != h {
-                    canvas.set_width(w);
-                    canvas.set_height(h);
-                }
-
-                let ctx = canvas
-                    .get_context("2d")
-                    .map_err(|_| RendererError::RenderFailed("Failed to get 2d context".into()))?
-                    .ok_or(RendererError::RenderFailed(
-                        "Failed to get 2d context".into(),
-                    ))?
-                    .dyn_into::<web_sys::CanvasRenderingContext2d>()
-                    .map_err(|_| {
-                        RendererError::RenderFailed("Failed to cast to 2d context".into())
-                    })?;
-
-                let clamped = wasm_bindgen::Clamped(&res[..]);
-                let image_data =
-                    web_sys::ImageData::new_with_u8_clamped_array_and_sh(clamped, w, h)
-                        .map_err(|e| RendererError::RenderFailed(format!("{:?}", e)))?;
-
-                ctx.put_image_data(&image_data, 0.0, 0.0)
-                    .map_err(|e| RendererError::RenderFailed(format!("{:?}", e)))?;
-                return Ok(());
-            }
-        }
-
-        // Fallback to active logic if no ID or other cases (legacy)
-        let lut_ref = self
-            .active_lut
-            .as_ref()
-            .and_then(|id| self.luts.get(id))
-            .map(|(d, s)| (d.as_slice(), *s));
-
-        let (res, w, h, _) = self
-            .pipeline
-            .process(data, width, height, settings, lut_ref)
-            .map_err(RendererError::RenderFailed)?;
-
-        if canvas.width() != w || canvas.height() != h {
-            canvas.set_width(w);
-            canvas.set_height(h);
-        }
-
-        // Draw to canvas using 2D context
-        let ctx = canvas
-            .get_context("2d")
-            .map_err(|_| RendererError::RenderFailed("Failed to get 2d context".into()))?
-            .ok_or(RendererError::RenderFailed(
-                "Failed to get 2d context".into(),
-            ))?
-            .dyn_into::<web_sys::CanvasRenderingContext2d>()
-            .map_err(|_| RendererError::RenderFailed("Failed to cast to 2d context".into()))?;
-
-        let clamped = wasm_bindgen::Clamped(&res[..]);
-        let image_data = web_sys::ImageData::new_with_u8_clamped_array_and_sh(clamped, w, h)
-            .map_err(|e| RendererError::RenderFailed(format!("{:?}", e)))?;
-
-        ctx.put_image_data(&image_data, 0.0, 0.0)
-            .map_err(|e| RendererError::RenderFailed(format!("{:?}", e)))?;
-
-        Ok(())
+        let frame = self.render(data, width, height, settings, None).await?;
+        draw(&frame, canvas)
     }
 }
 
@@ -1118,6 +1112,28 @@ pub struct QuickFixRenderer {
     renderer: Box<dyn Renderer>,
     backend_name: String,
     lut_cache: Option<(Vec<f32>, u32)>,
+}
+
+/// Draws a finished frame with the 2D context.
+fn draw(frame: &RenderedFrame, canvas: &web_sys::HtmlCanvasElement) -> Result<(), RendererError> {
+    let (w, h) = (frame.width, frame.height);
+    if canvas.width() != w || canvas.height() != h {
+        canvas.set_width(w);
+        canvas.set_height(h);
+    }
+    let ctx = canvas
+        .get_context("2d")
+        .map_err(|_| RendererError::RenderFailed("Failed to get 2d context".into()))?
+        .ok_or(RendererError::RenderFailed(
+            "Failed to get 2d context".into(),
+        ))?
+        .dyn_into::<web_sys::CanvasRenderingContext2d>()
+        .map_err(|_| RendererError::RenderFailed("Failed to cast to 2d context".into()))?;
+    let clamped = wasm_bindgen::Clamped(&frame.data[..]);
+    let image_data = web_sys::ImageData::new_with_u8_clamped_array_and_sh(clamped, w, h)
+        .map_err(|e| RendererError::RenderFailed(format!("{:?}", e)))?;
+    ctx.put_image_data(&image_data, 0.0, 0.0)
+        .map_err(|e| RendererError::RenderFailed(format!("{:?}", e)))
 }
 
 #[wasm_bindgen]
@@ -1164,11 +1180,7 @@ impl QuickFixRenderer {
         // 3. Fallback to CPU
         if force.is_none() || force == Some("cpu") {
             return Ok(QuickFixRenderer {
-                renderer: Box::new(CpuRenderer {
-                    luts: std::collections::HashMap::new(),
-                    active_lut: None,
-                    pipeline: Default::default(),
-                }),
+                renderer: Box::new(CpuRenderer::default()),
                 backend_name: "cpu".to_string(),
                 lut_cache: None,
             });
@@ -1230,6 +1242,19 @@ impl QuickFixRenderer {
         // Cache for CPU final export
         self.lut_cache = Some((lut.data, lut.size));
         Ok(())
+    }
+
+    #[wasm_bindgen(skip_typescript)]
+    pub fn set_look_lut(&mut self, lut: JsValue, id: Option<String>) -> Result<(), JsValue> {
+        let lut = if lut.is_null() || lut.is_undefined() {
+            None
+        } else {
+            let lut: LutResult = serde_wasm_bindgen::from_value(lut)?;
+            Some((lut.data, lut.size))
+        };
+        self.renderer
+            .set_look_lut(id.as_deref(), lut)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     #[wasm_bindgen(skip_typescript)]
@@ -1309,11 +1334,13 @@ impl QuickFixRenderer {
 
         // Exports always run on the CPU: tiles avoid GPU texture limits.
         // Use cached LUT
-        let lut_ref = self.lut_cache.as_ref().map(|(d, s)| (d.as_slice(), *s));
+        let luts = look::Luts {
+            photo: self.lut_cache.as_ref().map(|(d, s)| (d.as_slice(), *s)),
+            look: self.renderer.look_lut(&adjustments),
+        };
 
-        let (res, w, h) =
-            operations::final_render_tiled(data, width, height, &adjustments, lut_ref)
-                .map_err(|e| JsValue::from_str(&e))?;
+        let (res, w, h) = operations::final_render_tiled(data, width, height, &adjustments, luts)
+            .map_err(|e| JsValue::from_str(&e))?;
 
         let histogram = operations::compute_histogram(&res);
 
@@ -1557,11 +1584,7 @@ mod tests {
     #[test]
     fn test_cpu_renderer_lut_caching() {
         // Instantiate CpuRenderer directly
-        let mut renderer = CpuRenderer {
-            luts: std::collections::HashMap::new(),
-            active_lut: None,
-            pipeline: Default::default(),
-        };
+        let mut renderer = CpuRenderer::default();
 
         // LUT A: Red tint (R=1.0, G=0.0, B=0.0)
         let mut lut_a = Vec::with_capacity(8 * 3);
@@ -1643,5 +1666,34 @@ mod tests {
         assert!((res_c[0] as i32 - 128).abs() < 5);
         assert!((res_c[1] as i32 - 128).abs() < 5);
         assert!((res_c[2] as i32 - 128).abs() < 5);
+    }
+
+    #[test]
+    fn tables_of_looks_are_kept_beside_those_of_photos() {
+        let mut renderer = CpuRenderer::default();
+        let table = |color: [f32; 3]| (color.repeat(8), 2);
+        let (blue, size) = table([0.0, 0.0, 1.0]);
+        futures::executor::block_on(renderer.set_lut(None, &blue, size)).unwrap();
+        let red = Some(table([1.0, 0.0, 0.0]));
+        renderer.set_look_lut(Some("red"), red).unwrap();
+        let green = Some(table([0.0, 1.0, 0.0]));
+        renderer.set_look_lut(Some("green"), green).unwrap();
+
+        let render = |json: &str, renderer: &mut CpuRenderer| {
+            let settings = serde_json::from_str(json).unwrap();
+            let frame = renderer.render(&[9, 9, 9, 255], 1, 1, &settings, None);
+            futures::executor::block_on(frame).unwrap().data
+        };
+        let red = r#"{"look":{"adjustments":{"lut":{"intensity":1,"externalId":"red"}}}}"#;
+        let last = r#"{"look":{"adjustments":{"lut":{"intensity":1}}}}"#;
+        assert_eq!(render(red, &mut renderer), [255, 0, 0, 255]);
+        assert_eq!(render(last, &mut renderer), [0, 255, 0, 255]);
+        let photo = r#"{"lut":{"intensity":1}}"#;
+        assert_eq!(render(photo, &mut renderer), [0, 0, 255, 255]);
+
+        renderer.set_look_lut(Some("red"), None).unwrap();
+        assert_eq!(render(red, &mut renderer), [9, 9, 9, 255]);
+        renderer.set_look_lut(None, None).unwrap();
+        assert_eq!(render(last, &mut renderer), [9, 9, 9, 255]);
     }
 }
