@@ -57,6 +57,8 @@ pub struct GrainProfile {
     spread: f32,
     /// Length of a grain compared with its width.
     aspect: f32,
+    /// Layers of grains on top of each other. More of them look more even.
+    layers: u32,
     /// How far grains blur into each other, compared with their diameter.
     blur: f32,
     /// Share of the large, uneven clumps at a roughness of 0.5.
@@ -83,7 +85,8 @@ const BLACK_WHITE: GrainProfile = GrainProfile {
     diameter: 11.0,
     spread: 0.45,
     aspect: 1.0,
-    blur: 0.12,
+    layers: 5,
+    blur: 0.18,
     clumps: 0.4,
     strength: 28.0,
     peak: 0.5,
@@ -94,6 +97,7 @@ const NEGATIVE: GrainProfile = GrainProfile {
     spread: 0.3,
     aspect: 1.3,
     // Clouds of dye instead of silver.
+    layers: 6,
     blur: 0.28,
     clumps: 0.25,
     peak: 0.45,
@@ -118,6 +122,7 @@ const CINE: GrainProfile = GrainProfile {
 const MODERN: GrainProfile = GrainProfile {
     spread: 0.15,
     aspect: 2.0,
+    layers: 9,
     blur: 0.2,
     clumps: 0.1,
     ..BLACK_WHITE
@@ -187,7 +192,7 @@ pub const GRAIN_PROFILES: &[GrainProfile] = &[
     },
     GrainProfile {
         id: "neg-lowlight-800",
-        color: 0.45,
+        color: 0.4,
         diameter: 13.0,
         spread: 0.4,
         clumps: 0.45,
@@ -220,7 +225,7 @@ pub const GRAIN_PROFILES: &[GrainProfile] = &[
     },
     GrainProfile {
         id: "cine-500t",
-        color: 0.4,
+        color: 0.35,
         diameter: 11.0,
         clumps: 0.4,
         strength: 21.0,
@@ -237,7 +242,6 @@ pub const GRAIN_PROFILES: &[GrainProfile] = &[
     },
     GrainProfile {
         id: "cine-super8",
-        color: 0.4,
         film: 5.8,
         formats: false,
         diameter: 11.0,
@@ -261,64 +265,64 @@ const FADE: i64 = 32;
 /// The most points that count for a pixel in one direction.
 const TAPS: usize = 8;
 
-/// Draws grains until they cover half of the film. From 0 to 255 for each point.
+/// Draws layers of grains that each cover half of the film. A point is the sum of them.
 fn throw_grains(rng: &mut ChaCha8Rng, diameter: f32, profile: &GrainProfile) -> Vec<f32> {
-    // Each point has 4x4 bits.
-    const FINE: usize = 4;
+    // Each point has 2x2 bits in each layer.
+    const FINE: usize = 2;
     const SIDE: usize = SIZE * FINE;
     const WORDS: usize = SIDE / 64;
     const COVERED: f32 = 0.5;
-    let mut film = vec![0u64; SIDE * WORDS];
-    let mut fill = |y: i64, from: i64, to: i64| {
-        let row = y.rem_euclid(SIDE as i64) as usize * WORDS;
-        let mut x = from;
-        while x <= to {
-            let at = x.rem_euclid(SIDE as i64) as usize;
-            let bits = (64 - at % 64).min((to - x + 1) as usize);
-            film[row + at / 64] |= (u64::MAX >> (64 - bits)) << (at % 64);
-            x += bits as i64;
-        }
-    };
-
     let radius = diameter * FINE as f32 / 2.0;
     let spread = profile.spread;
     // The mean of the squared radii, which are distributed log-normally.
     let area = std::f32::consts::PI * radius * radius * (2.0 * spread * spread).exp();
     let count = -(1.0 - COVERED).ln() * (SIDE * SIDE) as f32 / area;
-    for _ in 0..count as usize {
-        let size: f32 = StandardNormal.sample(rng);
-        let r = radius * fmin((spread * size).exp(), 4.0);
-        let (long, short) = (r * profile.aspect.sqrt(), r / profile.aspect.sqrt());
-        let (sin, cos) = (rng.gen::<f32>() * std::f32::consts::PI).sin_cos();
-        let (cx, cy) = (
-            rng.gen::<f32>() * SIDE as f32,
-            rng.gen::<f32>() * SIDE as f32,
-        );
-        // The ellipse a x² + 2 b x y + c y² = 1.
-        let (l, s) = (1.0 / (long * long), 1.0 / (short * short));
-        let a = cos * cos * l + sin * sin * s;
-        let b = sin * cos * (l - s);
-        let c = sin * sin * l + cos * cos * s;
-        let reach = (a / (a * c - b * b)).sqrt();
-        for y in (cy - reach).ceil() as i64..=(cy + reach).floor() as i64 {
-            let dy = y as f32 - cy;
-            let root = (b * dy) * (b * dy) - a * (c * dy * dy - 1.0);
-            if root >= 0.0 {
-                let (middle, half) = (cx - b * dy / a, root.sqrt() / a);
-                let (from, to) = ((middle - half).ceil(), (middle + half).floor());
-                fill(y, from as i64, to as i64);
+    let mut points = vec![0.0f32; SIZE * SIZE];
+    for _ in 0..profile.layers {
+        let mut film = vec![0u64; SIDE * WORDS];
+        let mut fill = |y: i64, from: i64, to: i64| {
+            let row = y.rem_euclid(SIDE as i64) as usize * WORDS;
+            let mut x = from;
+            while x <= to {
+                let at = x.rem_euclid(SIDE as i64) as usize;
+                let bits = (64 - at % 64).min((to - x + 1) as usize);
+                film[row + at / 64] |= (u64::MAX >> (64 - bits)) << (at % 64);
+                x += bits as i64;
+            }
+        };
+
+        for _ in 0..count as usize {
+            let size: f32 = StandardNormal.sample(rng);
+            let r = radius * fmin((spread * size).exp(), 4.0);
+            let (long, short) = (r * profile.aspect.sqrt(), r / profile.aspect.sqrt());
+            let (sin, cos) = (rng.gen::<f32>() * std::f32::consts::PI).sin_cos();
+            let (cx, cy) = (
+                rng.gen::<f32>() * SIDE as f32,
+                rng.gen::<f32>() * SIDE as f32,
+            );
+            // The ellipse a x² + 2 b x y + c y² = 1.
+            let (l, s) = (1.0 / (long * long), 1.0 / (short * short));
+            let a = cos * cos * l + sin * sin * s;
+            let b = sin * cos * (l - s);
+            let c = sin * sin * l + cos * cos * s;
+            let reach = (a / (a * c - b * b)).sqrt();
+            for y in (cy - reach).ceil() as i64..=(cy + reach).floor() as i64 {
+                let dy = y as f32 - cy;
+                let root = (b * dy) * (b * dy) - a * (c * dy * dy - 1.0);
+                if root >= 0.0 {
+                    let (middle, half) = (cx - b * dy / a, root.sqrt() / a);
+                    let (from, to) = ((middle - half).ceil(), (middle + half).floor());
+                    fill(y, from as i64, to as i64);
+                }
             }
         }
-    }
 
-    let mut points = Vec::with_capacity(SIZE * SIZE);
-    for y in 0..SIZE {
-        let rows: [&[u64]; FINE] =
-            std::array::from_fn(|row| &film[(y * FINE + row) * WORDS..][..WORDS]);
-        for word in 0..WORDS {
-            for x in 0..64 / FINE {
-                let bits = rows.map(|row| (row[word] >> (x * FINE) & 15).count_ones());
-                points.push(bits.iter().sum::<u32>() as f32);
+        for (y, row) in points.chunks_exact_mut(SIZE).enumerate() {
+            let lines = film[y * FINE * WORDS..].split_at(WORDS);
+            for (x, point) in row.iter_mut().enumerate() {
+                let (word, bit) = (x * FINE / 64, x * FINE % 64);
+                let bits = (lines.0[word] >> bit & 3) | (lines.1[word] >> bit & 3) << 2;
+                *point += bits.count_ones() as f32;
             }
         }
     }
