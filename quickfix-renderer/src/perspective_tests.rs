@@ -822,6 +822,14 @@ fn found_lines_make_a_building_straight() {
         let found = find_guides(&camera.photo(), SIZE.0, SIZE.1, GuideMode::Auto);
         let found = found.unwrap_or_else(|| panic!("{camera:?}"));
         assert_eq!(found.lines.len(), 4, "{camera:?}");
+        for line in &found.lines {
+            // Long enough to hold, and on the photo.
+            let across = (line.to[0] - line.from[0]).abs();
+            let down = (line.to[1] - line.from[1]).abs();
+            assert!(across.max(down) > 0.35, "{camera:?} {line:?}");
+            let ends = line.from.iter().chain(&line.to);
+            assert!(ends.into_iter().all(|v| (-1e-3..=1.001).contains(v)));
+        }
         let corners = corners_from_guides(SIZE.0, SIZE.1, &found).unwrap();
         for [from, to] in UPRIGHT.into_iter().chain(LEVEL) {
             errors.push((

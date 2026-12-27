@@ -423,12 +423,17 @@ fn meeting_lines(
         return None;
     }
 
-    // Long lines that are far apart show best what happens.
+    // Long lines that are far apart show best what happens. Some have no room to be long.
+    let guide_length = |piece: &Piece| {
+        let [from, to] = guide_along(piece, meeting, main, size);
+        (to[0] - from[0]).hypot(to[1] - from[1])
+    };
     let mut chosen = (0.0, [agreeing[0], agreeing[1]]);
     for (i, a) in agreeing.iter().enumerate() {
         for b in &agreeing[i + 1..] {
             let apart = (middle(a)[other] - middle(b)[other]).abs();
-            let value = apart * (a.length * b.length).sqrt();
+            let shorter = guide_length(a).min(guide_length(b));
+            let value = apart * shorter * (a.length * b.length).powf(0.25);
             if value > chosen.0 {
                 chosen = (value, [a, b]);
             }
@@ -448,8 +453,8 @@ fn guide_along(piece: &Piece, meeting: [f64; 3], main: usize, size: [f64; 2]) ->
     let mut along = [0, 1].map(|axis| meeting[axis] - middle[axis] * meeting[2]);
     let length = along[0].hypot(along[1]) * along[main].signum();
     along = along.map(|value| value / length);
-    let half = (piece.length / 2.0).max(0.15 * size[main]);
-    [-1.0, 1.0].map(|side: f64| {
+    let half = (piece.length / 2.0).max(0.25 * size[main]);
+    let room = [-1.0, 1.0].map(|side: f64| {
         // Not beyond the edge of the photo.
         let reach = [0, 1].map(|axis| {
             let step = side * along[axis];
@@ -460,7 +465,11 @@ fn guide_along(piece: &Piece, meeting: [f64; 3], main: usize, size: [f64; 2]) ->
                 (edge - middle[axis]) / step
             }
         });
-        let reach = half.min(reach[0]).min(reach[1]);
+        reach[0].min(reach[1]).max(0.0)
+    });
+    // What one side has no room for goes to the other one.
+    [(-1.0, room[0], room[1]), (1.0, room[1], room[0])].map(|(side, room, opposite)| {
+        let reach = (half + (half - opposite).max(0.0)).min(room);
         [0, 1].map(|axis| middle[axis] + side * along[axis] * reach)
     })
 }

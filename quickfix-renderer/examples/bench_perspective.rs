@@ -8,7 +8,7 @@ use std::time::Instant;
 
 const RUNS: usize = 15;
 
-/// The middle of some runs, in milliseconds.
+/// The fastest of some runs, in milliseconds, which other programs disturb least.
 fn time<T>(name: &str, mut run: impl FnMut() -> T) -> T {
     let mut times = Vec::with_capacity(RUNS);
     let mut result = None;
@@ -18,7 +18,7 @@ fn time<T>(name: &str, mut run: impl FnMut() -> T) -> T {
         times.push(start.elapsed().as_secs_f64() * 1000.0);
     }
     times.sort_by(f64::total_cmp);
-    println!("{name}: {:.2} ms", times[RUNS / 2]);
+    println!("{name}: {:.2} ms", times[0]);
     result.unwrap()
 }
 
