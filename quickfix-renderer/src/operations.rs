@@ -754,15 +754,13 @@ pub fn final_render_with_images<'a>(
         }
 
         if let Some(film) = &film {
-            // Not for the border, which is cut off.
-            let field = film.field([x, y, limit_w, limit_h]);
-            film.apply(
-                &mut tile_buffer,
-                &field,
-                padding as u32,
-                padding as u32,
-                limit_w,
-            );
+            // Not for the border, which is cut off. In bands that fit into the cache.
+            const BAND: u32 = 64;
+            for from in (0..limit_h).step_by(BAND as usize) {
+                let field = film.field([x, y + from, limit_w, BAND.min(limit_h - from)]);
+                let top = padding as u32 + from;
+                film.apply(&mut tile_buffer, &field, padding as u32, top, limit_w);
+            }
         }
         if let (Some(grain), Some(noise)) = (&grain, &noise) {
             apply_grain_noise(&mut tile_buffer, grain, noise, pad_x as u32, pad_y as u32);
