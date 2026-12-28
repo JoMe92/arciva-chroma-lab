@@ -491,18 +491,7 @@ impl Renderer for WebGpuRenderer {
 
         // Uniforms
         // Calculate Homography
-        let vertical = settings
-            .geometry
-            .as_ref()
-            .and_then(|g| g.vertical)
-            .unwrap_or(0.0);
-        let horizontal = settings
-            .geometry
-            .as_ref()
-            .and_then(|g| g.horizontal)
-            .unwrap_or(0.0);
-        let corners = crate::geometry::calculate_distortion_state(vertical, horizontal);
-        let h = crate::geometry::calculate_homography_from_unit_square(&corners); // [f32; 9]
+        let (h, flip, rotation) = crate::geometry::shader_perspective(width, height, settings);
 
         // Pack into 3 vec4s for std140 layout
         let mat = [
@@ -519,32 +508,9 @@ impl Renderer for WebGpuRenderer {
                 .and_then(|c| c.saturation)
                 .unwrap_or(0.0)
                 .clamp(-1.0, 1.0),
-            flip_vertical: if settings
-                .geometry
-                .as_ref()
-                .and_then(|g| g.flip_vertical)
-                .unwrap_or(false)
-            {
-                1.0
-            } else {
-                0.0
-            },
-            flip_horizontal: if settings
-                .geometry
-                .as_ref()
-                .and_then(|g| g.flip_horizontal)
-                .unwrap_or(false)
-            {
-                1.0
-            } else {
-                0.0
-            },
-            crop_rotation: settings
-                .crop
-                .as_ref()
-                .and_then(|c| c.rotation)
-                .unwrap_or(0.0)
-                .to_radians(),
+            flip_vertical: if flip[1] { 1.0 } else { 0.0 },
+            flip_horizontal: if flip[0] { 1.0 } else { 0.0 },
+            crop_rotation: rotation,
             crop_aspect: settings
                 .crop
                 .as_ref()
@@ -1036,18 +1002,7 @@ impl Renderer for WebGpuRenderer {
 
         // Uniforms (same as render)
         // Calculate Homography
-        let vertical = settings
-            .geometry
-            .as_ref()
-            .and_then(|g| g.vertical)
-            .unwrap_or(0.0);
-        let horizontal = settings
-            .geometry
-            .as_ref()
-            .and_then(|g| g.horizontal)
-            .unwrap_or(0.0);
-        let corners = crate::geometry::calculate_distortion_state(vertical, horizontal);
-        let h = crate::geometry::calculate_homography_from_unit_square(&corners); // [f32; 9]
+        let (h, flip, rotation) = crate::geometry::shader_perspective(width, height, settings);
 
         // Pack into 3 vec4s for std140 layout
         // Col 0: h[0], h[1], h[2], pad
@@ -1067,32 +1022,9 @@ impl Renderer for WebGpuRenderer {
                 .and_then(|c| c.saturation)
                 .unwrap_or(0.0)
                 .clamp(-1.0, 1.0),
-            flip_vertical: if settings
-                .geometry
-                .as_ref()
-                .and_then(|g| g.flip_vertical)
-                .unwrap_or(false)
-            {
-                1.0
-            } else {
-                0.0
-            },
-            flip_horizontal: if settings
-                .geometry
-                .as_ref()
-                .and_then(|g| g.flip_horizontal)
-                .unwrap_or(false)
-            {
-                1.0
-            } else {
-                0.0
-            },
-            crop_rotation: settings
-                .crop
-                .as_ref()
-                .and_then(|c| c.rotation)
-                .unwrap_or(0.0)
-                .to_radians(),
+            flip_vertical: if flip[1] { 1.0 } else { 0.0 },
+            flip_horizontal: if flip[0] { 1.0 } else { 0.0 },
+            crop_rotation: rotation,
             crop_aspect: settings
                 .crop
                 .as_ref()
