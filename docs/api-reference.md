@@ -212,7 +212,7 @@ interface GrainSettings {
   scale?: number;                      // 0.5 to 2.0, times the size of the film's grain
   roughness?: number;                  // 0.0 (even) to 1.0 (clumps), 0.5 by default
   format?: "small" | "medium" | "large"; // 35 mm, 6x7 or 4x5
-  color?: number;                      // 0.0 (gray) to 1.0 (independent colors)
+  color?: number;                      // 0.0 (gray) to 1.0 (independent colors), 0.15 to 0.25 for color film
   shadows?: number;                    // 0.0 to 1.0, how much grain the tones get
   midtones?: number;
   highlights?: number;

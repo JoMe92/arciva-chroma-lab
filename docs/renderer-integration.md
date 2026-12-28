@@ -183,7 +183,7 @@ await client.render(null, 0, 0, {
 
 Without `grain.profile`, the grain is simple noise whose size counts in pixels of the result. A large export then looks finer than the preview. An unknown profile gives the same simple grain.
 
-With a profile, the grain belongs to the film. The long side of the uncropped photo is that of the film, so preview, crop and export show the same grain at the same place, and a crop makes it larger. A pixel is the mean of the grain on its area. In a small preview, fine grain is therefore weak or cannot be seen, just as if the export was made smaller. Judge it at 100 %.
+With a profile, the grain belongs to the film. The long side of the uncropped photo is that of the film, so preview, crop and export show the same grain at the same place, and a crop makes it larger. The grain is fine and even as in scans of film, at most a few pixels wide in a photo with 6000 pixels from 35 mm film, and its colors are weaker and coarser than its brightness. A pixel is the mean of the grain on its area. In a small preview, fine grain is therefore weak or cannot be seen, just as if the export was made smaller. Judge it at 100 %.
 
 **What the renderer has to know:**
 
