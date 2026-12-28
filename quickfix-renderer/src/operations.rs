@@ -928,7 +928,14 @@ fn apply_crop_rotate(img: &RgbaImage, settings: &CropSettings) -> RgbaImage {
     RgbaImage::from_fn(width, height, |x, y| {
         let dx = (left + x) as f32 + 0.5 - cx;
         let dy = (top + y) as f32 + 0.5 - cy;
-        sample_bicubic(img, dx * cos + dy * sin + cx, -dx * sin + dy * cos + cy)
+        let (u, v) = (dx * cos + dy * sin + cx, -dx * sin + dy * cos + cy);
+        // Without a frame, the corners are empty, as in the export. The edge of the photo
+        // would be smeared over them otherwise.
+        let (width, height) = (img.width() as f32, img.height() as f32);
+        if !(0.0..=width).contains(&u) || !(0.0..=height).contains(&v) {
+            return Rgba([0, 0, 0, 0]);
+        }
+        sample_bicubic(img, u, v)
     })
 }
 
@@ -3152,6 +3159,34 @@ mod tests {
         [("patch", patch), ("subject", subject)]
             .map(|(name, image)| (name.to_string(), Arc::new(image)))
             .into()
+    }
+
+    #[test]
+    fn a_turned_photo_without_a_frame_has_the_same_corners_in_preview_and_export() {
+        let (width, height) = (90, 60);
+        let data = gradient(width, height);
+        for json in [
+            r#"{"crop":{"rotation":4.0}}"#,
+            r#"{"crop":{"rotation":-12.5}}"#,
+            r#"{"crop":{"rotation":4.0,"aspect_ratio":1.0}}"#,
+            r#"{"crop":{"rotation":8.0,"rect":{"x":0.0,"y":0.0,"width":0.5,"height":0.5}}}"#,
+        ] {
+            let adjustments: QuickFixAdjustments = serde_json::from_str(json).unwrap();
+            let (export, w, h) =
+                final_render_tiled(&data, width, height, &adjustments, None).unwrap();
+            let (preview, pw, ph, _) =
+                process_frame_internal(&data, width, height, &adjustments, None).unwrap();
+            assert_eq!((w, h), (pw, ph), "{json}");
+            let empty = |frame: &[u8]| frame.chunks_exact(4).filter(|p| p[3] == 0).count();
+            assert!(empty(&export) > 0, "{json}");
+            // A pixel on the edge can be on either side of it by rounding.
+            let different = export
+                .chunks_exact(4)
+                .zip(preview.chunks_exact(4))
+                .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 1))
+                .count();
+            assert!(different <= 2, "{json}: {different} pixels");
+        }
     }
 
     #[test]
