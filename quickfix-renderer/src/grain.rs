@@ -8,7 +8,8 @@
 //! A render puts the pattern on the film, whose long side is that of the uncropped photo.
 //! A pixel is the mean of the pattern over its area on the film. So fine grain fades away
 //! in a small picture, as if a large one was made smaller, instead of becoming coarser.
-//! Cells with random parts of the pattern hide that it repeats.
+//! Cells with random parts of the pattern, also mirrored, turned and inverted, hide that it
+//! repeats. The gray grain has two layers of them, so no place looks exactly like another.
 //!
 //! All pixels of a photo have the same size on the film. So a large photo gets a [`Tile`]:
 //! the pattern in pixels, from which its cells are copied.
@@ -20,6 +21,7 @@ use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, StandardNormal};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
+use std::f32::consts::FRAC_1_SQRT_2;
 use std::f64::consts::FRAC_PI_2;
 use std::sync::{Arc, Mutex};
 
@@ -62,7 +64,8 @@ pub struct GrainProfile {
     spread: f32,
     /// Length of a grain compared with its width.
     aspect: f32,
-    /// Layers of grains on top of each other. More of them look more even.
+    /// Layers of grains on top of each other in the pattern, which the gray grain has twice.
+    /// More of them look more even.
     layers: u32,
     /// How far grains blur into each other, compared with their diameter.
     blur: f32,
@@ -94,7 +97,7 @@ const BLACK_WHITE: GrainProfile = GrainProfile {
     diameter: 9.0,
     spread: 0.25,
     aspect: 1.0,
-    layers: 5,
+    layers: 3,
     blur: 0.2,
     clumps: 0.05,
     strength: 28.0,
@@ -106,7 +109,7 @@ const NEGATIVE: GrainProfile = GrainProfile {
     spread: 0.2,
     aspect: 1.15,
     // Clouds of dye instead of silver.
-    layers: 6,
+    layers: 3,
     blur: 0.25,
     clumps: 0.05,
     peak: 0.45,
@@ -129,7 +132,7 @@ const CINE: GrainProfile = GrainProfile {
 const MODERN: GrainProfile = GrainProfile {
     spread: 0.1,
     aspect: 1.6,
-    layers: 9,
+    layers: 5,
     clumps: 0.0,
     ..BLACK_WHITE
 };
@@ -261,12 +264,12 @@ const DIAMETER: f32 = 4.0;
 /// Halves of the pattern, down to a single point.
 const LEVELS: usize = SIZE.ilog2() as usize + 1;
 /// Points on each side of a cell with one part of the pattern.
-const CELL: i64 = 512;
+const CELL: i64 = 256;
 /// Points over which one cell fades into the next.
-const FADE: i64 = 32;
+const FADE: i64 = 16;
 /// The most points that count for a pixel in one direction.
 const TAPS: usize = 8;
-/// Size of the grains of a color, compared with the gray ones.
+/// Size of the grains that blue has of its own, compared with the gray ones.
 const COLOR_SIZE: f64 = 1.6;
 
 /// Draws layers of grains that each cover half of the film. A point is the sum of them.
@@ -399,7 +402,7 @@ type Parts = [Vec<i8>; 2];
 /// A profile with its roughness, in full size and in halves of it.
 struct Pattern {
     levels: Vec<Vec<f32>>,
-    /// What makes the deviation of gray and of colored grain 1 in a photo with 6000 pixels.
+    /// What makes the deviation of both layers of gray and of colored grain 1 in a photo with 6000 pixels.
     strength: [f32; 2],
 }
 
@@ -525,6 +528,8 @@ impl Pattern {
             pattern.add(&mut sample, SAMPLE, &taps, &taps, level);
             1.0 / deviation(&sample).1
         });
+        // Two layers of gray are as strong as one.
+        pattern.strength[0] *= FRAC_1_SQRT_2;
         pattern
     }
 
@@ -534,21 +539,23 @@ impl Pattern {
         let level = level(film.step);
         for row in film.cells(film.y, top, height) {
             for column in film.cells(film.x, left, width) {
-                let [x, y] = shifts(seed, &column, &row);
-                let taps = |span: &Span, offset: f64, shift: f64| {
+                let piece = Piece::new(seed, &column, &row);
+                let taps = |span: &Span, offset: f64, side: usize, sign: f32| {
                     let taps = |pixel| {
                         let start = film.start(span, offset, pixel);
-                        Taps::new(start + shift, film.step, level, film.share(start))
+                        let share = film.share(start) * sign;
+                        Taps::new(piece.start(side, start, film.step), film.step, level, share)
                     };
                     (span.start..span.end).map(taps).collect::<Vec<_>>()
                 };
+                let sign = if piece.inverted { -1.0 } else { 1.0 };
                 let from =
                     (row.start - top) as usize * width as usize + (column.start - left) as usize;
                 self.add(
                     &mut out[from..],
                     width as usize,
-                    &taps(&column, film.x, x),
-                    &taps(&row, film.y, y),
+                    &taps(&column, film.x, 0, sign),
+                    &taps(&row, film.y, 1, 1.0),
                     level,
                 );
             }
@@ -562,7 +569,9 @@ impl Pattern {
         let (Some(first), Some(last)) = (columns.first(), columns.last()) else {
             return;
         };
-        let (first, length) = (first.first, (last.first - first.first) as usize + TAPS);
+        // They run backwards in a mirrored cell.
+        let (first, last) = (first.first.min(last.first), first.first.max(last.first));
+        let length = (last - first) as usize + TAPS;
         let mut line = Vec::new();
         for (taps, out) in rows.iter().zip(out.chunks_mut(stride)) {
             line.clear();
@@ -602,10 +611,34 @@ fn level(step: f64) -> usize {
     ((step / 3.0).log2().floor().max(0.0) as usize).min(LEVELS - 1)
 }
 
-/// The part of the pattern that a cell has, in points.
-fn shifts(seed: u64, column: &Span, row: &Span) -> [f64; 2] {
-    let random = mix_bits(seed, column.cell, row.cell);
-    [random, random >> 20].map(|bits| (bits % CELL as u64) as f64)
+/// The part of the pattern that a cell has.
+struct Piece {
+    /// In points.
+    shift: [f64; 2],
+    mirrored: [bool; 2],
+    inverted: bool,
+}
+
+impl Piece {
+    fn new(seed: u64, column: &Span, row: &Span) -> Self {
+        let random = mix_bits(seed, column.cell, row.cell);
+        Self {
+            shift: [random, random >> 20].map(|bits| (bits % SIZE as u64) as f64),
+            mirrored: [60, 61].map(|bit| random >> bit & 1 == 1),
+            inverted: random >> 62 & 1 == 1,
+        }
+    }
+
+    /// Where a pixel begins in the pattern that begins at `start` in the cell. Mirroring
+    /// both sides turns the cell.
+    fn start(&self, side: usize, start: f64, step: f64) -> f64 {
+        let start = if self.mirrored[side] {
+            (CELL + FADE) as f64 - start - step
+        } else {
+            start
+        };
+        start + self.shift[side]
+    }
 }
 
 /// Grain in steps of 1/4096 of its deviation.
@@ -619,8 +652,9 @@ struct Tile {
     side: usize,
     /// Places between two pixels at which a cell can begin, in each direction.
     phases: usize,
-    /// One picture for each of these places, row by row.
-    pixels: Vec<Vec<i16>>,
+    /// One picture for each of these places, row by row, in steps of `UNIT`. They are small
+    /// so that the pictures stay in the cache.
+    pixels: Vec<Vec<i8>>,
 }
 
 impl Tile {
@@ -629,7 +663,7 @@ impl Tile {
     fn size(step: f64, pixels: f64) -> Option<(usize, usize)> {
         // Cells are then at most 0.75 points, a fifth of a grain, from their place.
         let phases = (step / 1.5).ceil();
-        let side = ((2 * CELL + FADE) as f64 / step).ceil() + 3.0;
+        let side = ((SIZE as i64 + CELL + FADE) as f64 / step).ceil() + 3.0;
         // No more than 18 MB, however large the photo is.
         let count = (side * phases).powi(2);
         let small = count * 2.0 <= pixels && count <= 9e6;
@@ -650,7 +684,14 @@ impl Tile {
             let mut values = vec![0.0f32; side * side];
             let (rows, columns) = (&taps[index / phases], &taps[index % phases]);
             pattern.add(&mut values, side, columns, rows, level);
-            values.iter().map(|value| steps(value * strength)).collect()
+            let small = |value: &f32| {
+                clamp(
+                    (value * strength * 4096.0 / UNIT as f32).round(),
+                    -127.0,
+                    127.0,
+                ) as i8
+            };
+            values.iter().map(small).collect()
         };
         let all = 0..phases * phases;
         #[cfg(not(target_arch = "wasm32"))]
@@ -664,18 +705,14 @@ impl Tile {
         }
     }
 
-    /// The same as [`Pattern::add_to`] for an empty part.
-    fn field(&self, film: &Film, part: [u32; 4], seed: u64) -> Vec<i16> {
+    /// The same as [`Pattern::add_to`].
+    fn add_to(&self, out: &mut [i16], film: &Film, part: [u32; 4], seed: u64) {
         let [left, top, width, height] = part;
-        let mut out = vec![0i16; width as usize * height as usize];
-        // The phase of a cell, and the pixel of the tile for its first one.
-        let place = |span: &Span, offset: f64, shift: f64| {
-            let start = (film.start(span, offset, span.start) + shift) / film.step + 1.0;
-            let at = (start * self.phases as f64).round().max(0.0) as usize;
-            (at % self.phases, at / self.phases)
-        };
-        let shares = |span: &Span, offset: f64| -> Vec<f32> {
-            let share = |pixel| film.share(film.start(span, offset, pixel));
+        let shares = |span: &Span, offset: f64| -> Vec<i32> {
+            let share = |pixel| {
+                let share = film.share(film.start(span, offset, pixel));
+                (share * FULL as f32).round() as i32
+            };
             (span.start..span.end).map(share).collect()
         };
         let columns: Vec<_> = film
@@ -685,14 +722,21 @@ impl Tile {
         for row in film.cells(film.y, top, height) {
             let row_shares = shares(&row, film.y);
             for (column_shares, column) in &columns {
-                let [x, y] = shifts(seed, column, &row);
-                let (phase_x, x) = place(column, film.x, x);
-                let (phase_y, y) = place(&row, film.y, y);
+                let piece = Piece::new(seed, column, &row);
+                // The phase of the cell, and the pixel of the tile for its first one.
+                let place = |side: usize, span: &Span, offset: f64| {
+                    let start = piece.start(side, film.start(span, offset, span.start), film.step);
+                    let at = ((start / film.step + 1.0) * self.phases as f64).round();
+                    let at = at.max(0.0) as usize;
+                    (at % self.phases, at / self.phases)
+                };
+                let (phase_x, x) = place(0, column, film.x);
+                let (phase_y, y) = place(1, &row, film.y);
                 let picture = &self.pixels[phase_y * self.phases + phase_x];
-                // No other cell reaches the pixels between the edges.
-                let faded = |share: &&f32| **share < 1.0;
+                let count = column_shares.len();
+                let faded = |share: &&i32| **share < FULL;
                 let begin = column_shares.iter().take_while(faded).count();
-                let end = column_shares.len()
+                let end = count
                     - column_shares[begin..]
                         .iter()
                         .rev()
@@ -701,26 +745,62 @@ impl Tile {
                 for (i, row_share) in row_shares.iter().enumerate() {
                     let from = (row.start - top) as usize + i;
                     let from = from * width as usize + (column.start - left) as usize;
-                    let out = &mut out[from..][..column_shares.len()];
-                    let source = &picture[(y + i) * self.side + x..][..column_shares.len()];
-                    let mut add = |range: std::ops::Range<usize>| {
-                        let pixels = out[range.clone()].iter_mut().zip(&source[range.clone()]);
-                        for ((out, value), share) in pixels.zip(&column_shares[range]) {
-                            *out = out.saturating_add((*value as f32 * share * row_share) as i16);
-                        }
-                    };
-                    if *row_share < 1.0 {
-                        add(0..column_shares.len());
+                    let out = &mut out[from..][..count];
+                    let y = if piece.mirrored[1] { y - i } else { y + i };
+                    let line = &picture[y * self.side..][..self.side];
+                    // Pixels between the edges have the full strength.
+                    let full = if *row_share < FULL { 0..0 } else { begin..end };
+                    let share = if piece.inverted {
+                        -row_share
                     } else {
-                        add(0..begin);
-                        add(end..column_shares.len());
-                        out[begin..end].copy_from_slice(&source[begin..end]);
+                        *row_share
+                    };
+                    if piece.mirrored[0] {
+                        let source = &line[x + 1 - count..=x];
+                        let part = |from, to| source[count - to..count - from].iter().rev();
+                        add_line(out, part, column_shares, share, full);
+                    } else {
+                        let part = |from, to| line[x + from..x + to].iter();
+                        add_line(out, part, column_shares, share, full);
                     }
                 }
             }
         }
-        out
     }
+}
+
+/// A step of the pixels of tiles in steps of a [`Field`].
+const UNIT: i16 = 170;
+/// A share of 1 for the pixels of tiles.
+const FULL: i32 = 1 << 15;
+
+/// Adds a line of a cell, whose pixels `source` gives from one place to another. Those in
+/// `full` have the whole share.
+fn add_line<'a, Pixels: Iterator<Item = &'a i8>>(
+    out: &mut [i16],
+    source: impl Fn(usize, usize) -> Pixels,
+    shares: &[i32],
+    row_share: i32,
+    full: std::ops::Range<usize>,
+) {
+    let mut fade = |from: usize, to: usize| {
+        let pixels = out[from..to].iter_mut().zip(source(from, to));
+        for ((out, value), share) in pixels.zip(&shares[from..to]) {
+            let share = (share * (row_share >> 1)) >> 14;
+            let value = *value as i32 * UNIT as i32;
+            *out = out.saturating_add(((value * share) >> 15) as i16);
+        }
+    };
+    if full.is_empty() {
+        return fade(0, shares.len());
+    }
+    fade(0, full.start);
+    fade(full.end, shares.len());
+    let pixels = out[full.clone()]
+        .iter_mut()
+        .zip(source(full.start, full.end));
+    let unit = if row_share < 0 { -UNIT } else { UNIT };
+    pixels.for_each(|(out, value)| *out = out.saturating_add(*value as i16 * unit));
 }
 
 /// Where the pixels of a frame are on the film.
@@ -731,6 +811,8 @@ struct Film {
     /// The uncropped photo begins this many pixels before the frame.
     x: f64,
     y: f64,
+    /// Points from the first cell to the edge of the photo.
+    lag: f64,
 }
 
 /// The pixels of a frame that a cell reaches in one direction.
@@ -751,11 +833,11 @@ struct Taps {
 impl Film {
     fn cells(&self, offset: f64, start: u32, length: u32) -> impl Iterator<Item = Span> + '_ {
         let end = start + length;
-        let point = |pixel: u32| (pixel as f64 + offset + 0.5) * self.step;
+        let point = |pixel: u32| (pixel as f64 + offset + 0.5) * self.step + self.lag;
         let first = ((point(start) - FADE as f64) / CELL as f64).floor() as i64;
         let last = (point(end) / CELL as f64).floor() as i64;
         // The first pixel whose center is not before a point.
-        let pixel = move |point: i64| (point as f64 / self.step - offset - 0.5).ceil();
+        let pixel = move |point: i64| ((point as f64 - self.lag) / self.step - offset - 0.5).ceil();
         (first..=last).filter_map(move |cell| {
             let limit = |point| pixel(point).clamp(start as f64, end as f64) as u32;
             let (start, end) = (limit(cell * CELL), limit((cell + 1) * CELL + FADE));
@@ -765,7 +847,7 @@ impl Film {
 
     /// The points from the start of a cell to that of a pixel.
     fn start(&self, span: &Span, offset: f64, pixel: u32) -> f64 {
-        (pixel as f64 + offset) * self.step - (span.cell * CELL) as f64
+        (pixel as f64 + offset) * self.step + self.lag - (span.cell * CELL) as f64
     }
 
     /// How much a pixel takes from a cell.
@@ -832,7 +914,7 @@ fn mix_bits(seed: u64, x: i64, y: i64) -> u64 {
 }
 
 /// The grain of a part of a frame, in steps of 1/4096 of its deviation. One plane for gray
-/// grain, two more for colors.
+/// grain, two more for what red and blue have of their own.
 pub(crate) struct Field(Vec<Vec<i16>>);
 
 /// Everything that a [`Field`] depends on.
@@ -929,6 +1011,7 @@ impl FilmGrain {
                     step,
                     x: photo.x + crop.0 as f64,
                     y: photo.y + crop.1 as f64,
+                    lag: 0.0,
                 },
                 colored: color > 0.0,
                 tiled: [0, 1].map(|i| tiles[i].is_some()),
@@ -943,26 +1026,38 @@ impl FilmGrain {
     }
 
     pub(crate) fn field(&self, part: [u32; 4]) -> Field {
-        let mut values = Vec::new();
-        let planes = if self.key.colored { 3 } else { 1 };
-        let plane = |index: u64| {
-            // Each plane has other parts of the pattern.
+        let count = part[2] as usize * part[3] as usize;
+        // Each layer has other parts of the pattern.
+        let layer = |index: u64, kind: usize, film: Film| {
             let seed = self.key.seed ^ index << 62;
-            let kind = (index > 0) as usize;
-            let mut film = self.key.film;
-            if index > 0 {
-                film.step /= COLOR_SIZE;
-            }
+            let mut plane = vec![0i16; count];
             if let Some(tile) = &self.tiles[kind] {
-                return tile.field(&film, part, seed);
+                tile.add_to(&mut plane, &film, part, seed);
+                return plane;
             }
-            values.clear();
-            values.resize(part[2] as usize * part[3] as usize, 0.0f32);
+            let mut values = vec![0.0f32; count];
             self.pattern.add_to(&mut values, &film, part, seed);
             let strength = self.pattern.strength[kind];
-            values.iter().map(|value| steps(value * strength)).collect()
+            for (out, value) in plane.iter_mut().zip(&values) {
+                *out = steps(value * strength);
+            }
+            plane
         };
-        Field((0..planes).map(plane).collect())
+        let film = self.key.film;
+        let mut gray = layer(0, 0, film);
+        // The cells of the second gray layer begin in the middle of the others.
+        let lag = CELL as f64 / 2.0;
+        let mut second = layer(1, 0, Film { lag, ..film });
+        for (a, b) in gray.iter_mut().zip(&mut second) {
+            // The difference is as strong as the sum and independent of it.
+            (*a, *b) = (a.saturating_add(*b), a.saturating_sub(*b));
+        }
+        if !self.key.colored {
+            return Field(vec![gray]);
+        }
+        let step = film.step / COLOR_SIZE;
+        let blue = layer(2, 1, Film { step, ..film });
+        Field(vec![gray, second, blue])
     }
 
     /// Like [`FilmGrain::field`], but only calculated if `fields` does not have it.
@@ -998,34 +1093,39 @@ impl FilmGrain {
         let [red_mix, blue_mix] = self.mix.map(|mix| mix.map(|share| share / 4096.0));
         let rows = img.chunks_exact_mut(stride).skip(top as usize);
         let planes: Vec<_> = field.0.iter().map(|p| p.chunks_exact(width)).collect();
+        // In loops of their own, which the compiler can turn into vectors.
+        let mut strengths = vec![0.0f32; width];
         for (y, (row, base)) in rows.zip(planes[0].clone()).enumerate() {
-            let row = &mut row[left as usize * 4..][..width * 4];
-            let pixels = row.as_chunks_mut::<4>().0.iter_mut().zip(base);
-            let strength = |pixel: &[u8; 4]| {
+            let row = row[left as usize * 4..][..width * 4].as_chunks_mut::<4>().0;
+            for (strength, pixel) in strengths.iter_mut().zip(&*row) {
                 let [r, g, b, _] = pixel.map(|value| value as u32);
-                self.tones[((77 * r + 150 * g + 29 * b) >> 8) as usize]
-            };
+                *strength = self.tones[((77 * r + 150 * g + 29 * b) >> 8) as usize];
+            }
             let changed = |value: u8, grain: f32| clamp_u8(value as f32 + grain + 0.5);
+            let pixels = row.iter_mut().zip(base).zip(&strengths);
             if planes.len() == 1 {
-                for (pixel, value) in pixels {
-                    let grain = *value as f32 * strength(pixel) / 4096.0;
-                    for channel in &mut pixel[..3] {
-                        *channel = changed(*channel, grain);
-                    }
+                for ((pixel, value), strength) in pixels {
+                    let grain = *value as f32 * strength / 4096.0;
+                    let [r, g, b, a] = *pixel;
+                    *pixel = [changed(r, grain), changed(g, grain), changed(b, grain), a];
                 }
                 continue;
             }
             // Green has the gray grain alone, so that the brightness changes little with the
             // share of the colors.
             let line = |plane: usize| &field.0[plane][y * width..][..width];
-            for ((pixel, value), (red, blue)) in pixels.zip(line(1).iter().zip(line(2))) {
-                let strength = strength(pixel);
+            for (((pixel, value), strength), (red, blue)) in pixels.zip(line(1).iter().zip(line(2)))
+            {
                 let mixed = |own: i16, [gray, color]: [f32; 2]| {
                     (*value as f32 * gray + own as f32 * color) * strength
                 };
-                pixel[0] = changed(pixel[0], mixed(*red, red_mix));
-                pixel[1] = changed(pixel[1], *value as f32 * strength / 4096.0);
-                pixel[2] = changed(pixel[2], mixed(*blue, blue_mix));
+                let [r, g, b, a] = *pixel;
+                *pixel = [
+                    changed(r, mixed(*red, red_mix)),
+                    changed(g, *value as f32 * strength / 4096.0),
+                    changed(b, mixed(*blue, blue_mix)),
+                    a,
+                ];
             }
         }
     }
@@ -1178,13 +1278,33 @@ mod tests {
             let same = correlation(&grain[..grain.len() - lag * side], &grain[lag * side..]);
             assert!(same.abs() < 0.03, "{lag}: {same}");
         }
+        // No place has a copy, not even an inverted one. The pattern alone would have some.
+        const PATCH: usize = 24;
+        let patch = |x: usize, y: usize| {
+            let rows = (y..y + PATCH).map(move |y| y * side + x);
+            rows.flat_map(|from| grain[from..][..PATCH].iter().copied())
+        };
+        for (x, y) in [(100, 100), (400, 300), (650, 500)] {
+            let place: Vec<f32> = patch(x, y).collect();
+            let own = place.iter().map(|v| v * v).sum::<f32>();
+            for (other_x, other_y) in (0..800 * 800usize).map(|i| (i % 800, i / 800)) {
+                if other_x.abs_diff(x) + other_y.abs_diff(y) > PATCH {
+                    let (product, square) = place
+                        .iter()
+                        .zip(patch(other_x, other_y))
+                        .fold((0.0, 0.0), |sum, (a, b)| (sum.0 + a * b, sum.1 + b * b));
+                    let same = product.abs() / (own * square).sqrt();
+                    assert!(same < 0.85, "{x} {y} like {other_x} {other_y}: {same}");
+                }
+            }
+        }
         // Columns where cells fade are as strong as the others.
         let strength = |from: usize, to: usize| {
             let faded = |(at, _): &(usize, &f32)| (from..to).contains(&(at % side % CELL as usize));
             let values = grain.iter().enumerate().filter(faded).map(|(_, v)| *v);
             deviation(&values.collect::<Vec<_>>()).1
         };
-        let share = strength(4, 28) / strength(100, 200);
+        let share = strength(2, 14) / strength(40, 100);
         assert!((share - 1.0).abs() < 0.06, "{share}");
     }
 
@@ -1223,11 +1343,13 @@ mod tests {
             }
         }
         // Close to the pattern itself, also where cells fade.
-        let mut exact = vec![0.0; 900 * 600];
-        let (part, seed) = ([1000, 700, 900, 600], film.key.seed);
-        film.pattern.add_to(&mut exact, &film.key.film, part, seed);
-        let tiled: Vec<f32> = whole.0[0].iter().map(|v| *v as f32).collect();
-        let same = correlation(&exact, &tiled);
+        let exact = FilmGrain {
+            tiles: [None, None],
+            ..film
+        };
+        let exact = exact.field([1000, 700, 900, 600]);
+        let values = |field: &Field| field.0[0].iter().map(|v| *v as f32).collect::<Vec<_>>();
+        let same = correlation(&values(&exact), &values(&whole));
         assert!(same > 0.97, "{same}");
     }
 
