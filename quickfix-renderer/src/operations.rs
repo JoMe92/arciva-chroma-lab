@@ -1,5 +1,7 @@
 use crate::colors;
 use crate::geometry::SourceMap;
+use crate::grain::{Fields, FilmGrain};
+use crate::look::{Lut, Luts};
 use crate::masks::{Drawings, Images, Mask, MaskPart};
 use crate::{
     ColorSettings, CropSettings, CurvesSettings, DehazeSettings, DenoiseSettings, ExposureSettings,
@@ -38,7 +40,7 @@ pub(crate) fn clamp(v: f32, min_val: f32, max_val: f32) -> f32 {
 }
 
 #[inline(always)]
-fn clamp_u8(v: f32) -> u8 {
+pub(crate) fn clamp_u8(v: f32) -> u8 {
     if cfg!(target_arch = "wasm32") {
         // Same result as below, but the direct conversion has no SIMD form in WASM.
         clamp(v, 0.0, 255.0) as i32 as u8
@@ -71,14 +73,14 @@ pub fn compute_histogram(data: &[u8]) -> Vec<u32> {
     histogram
 }
 
-pub fn process_frame_internal(
+pub fn process_frame_internal<'a>(
     data: &[u8],
     width: u32,
     height: u32,
     adjustments: &QuickFixAdjustments,
-    lut_buffer: Option<(&[f32], u32)>,
+    luts: impl Into<Luts<'a>>,
 ) -> Result<(Vec<u8>, u32, u32, Vec<u32>), String> {
-    PreviewPipeline::default().process(data, width, height, adjustments, lut_buffer)
+    PreviewPipeline::default().process(data, width, height, adjustments, luts)
 }
 
 fn has_geometry(adjustments: &QuickFixAdjustments) -> bool {
@@ -119,6 +121,7 @@ pub struct PreviewPipeline {
     masks: Vec<(StepKey, Vec<MaskPart>, Arc<Vec<u8>>)>,
     drawings: Drawings,
     images: Images,
+    grain: Fields,
 }
 
 /// Identifies the photo and all settings that led to an image.
@@ -154,13 +157,14 @@ impl PreviewPipeline {
         self.drawings.forget_images();
     }
 
-    pub fn process(
+    /// `luts` is the table of the photo as an `Option`, or [`Luts`] with that of the look.
+    pub fn process<'a>(
         &mut self,
         data: &[u8],
         width: u32,
         height: u32,
         adjustments: &QuickFixAdjustments,
-        lut_buffer: Option<(&[f32], u32)>,
+        luts: impl Into<Luts<'a>>,
     ) -> Result<(Vec<u8>, u32, u32, Vec<u32>), String> {
         let layers = active_layers(adjustments);
         let (img, key) = self.first_steps(data, width, height, adjustments, !layers.is_empty())?;
@@ -168,7 +172,15 @@ impl PreviewPipeline {
         for layer in &layers {
             masks.push(self.mask(&img, &key, &layer.mask, (width, height), adjustments));
         }
-        Ok(finish_frame(img, adjustments, lut_buffer, &layers, &masks))
+        Ok(finish_frame(
+            img,
+            adjustments,
+            luts.into(),
+            &layers,
+            &masks,
+            (width, height),
+            &mut self.grain,
+        ))
     }
 
     /// How much layer `index` changes each pixel of the finished frame, from 0 to 255,
@@ -338,12 +350,11 @@ fn active_layers(adjustments: &QuickFixAdjustments) -> Vec<&Layer> {
         .collect()
 }
 
-/// Steps 4 to 8, which a layer can have as well.
+/// Steps 4 to 7, which a layer can have as well.
 fn apply_colors(
     img: &mut RgbaImage,
     adjustments: &QuickFixAdjustments,
     tone: Option<&ToneTables>,
-    lut_buffer: Option<(&[f32], u32)>,
     radii: Radii,
 ) {
     // 3.5 Fringes, as long as the colors are those of the lens
@@ -408,26 +419,69 @@ fn apply_colors(
         let amount = clamp(texture.amount, -1.0, 1.0);
         apply_local_contrast::<true>(img, amount, radii.texture);
     }
-    // 8. LUT
-    if let (Some(lut_settings), Some((lut_data, lut_size))) = (&adjustments.lut, lut_buffer) {
-        apply_lut_in_place(img, lut_data, lut_size, lut_settings);
+}
+
+fn apply_lut(img: &mut RgbaImage, adjustments: &QuickFixAdjustments, lut: Option<Lut>) {
+    if let (Some(settings), Some((data, size))) = (&adjustments.lut, lut) {
+        apply_lut_in_place(img, data, size, settings);
     }
 }
 
-/// A layer with everything that is the same for the whole photo.
-struct ReadyLayer {
+/// Steps 4 to 8: the light and color of the photo, then its look, then its LUT.
+fn apply_colors_and_look(
+    img: &mut RgbaImage,
+    adjustments: &QuickFixAdjustments,
+    tone: Option<&ToneTables>,
+    look: Option<&ReadyLayer>,
+    luts: Luts,
+    radii: Radii,
+) {
+    apply_colors(img, adjustments, tone, radii);
+    // 7.9 Look
+    if let Some(look) = look {
+        look.apply_everywhere(img, luts.look, radii);
+    }
+    // 8. LUT
+    apply_lut(img, adjustments, luts.photo);
+}
+
+/// A layer or a look with everything that is the same for the whole photo.
+pub(crate) struct ReadyLayer {
     adjustments: QuickFixAdjustments,
     tone: Option<ToneTables>,
     opacity: f32,
 }
 
 impl ReadyLayer {
-    fn new(layer: &Layer) -> Self {
-        let adjustments = layer.adjustments.to_adjustments();
+    pub(crate) fn new(adjustments: QuickFixAdjustments, opacity: f32) -> Self {
         Self {
             tone: ToneTables::new(&adjustments),
             adjustments,
-            opacity: clamp(layer.opacity, 0.0, 1.0),
+            opacity: clamp(opacity, 0.0, 1.0),
+        }
+    }
+
+    fn change(&self, img: &mut RgbaImage, lut: Option<Lut>, radii: Radii) {
+        apply_colors(img, &self.adjustments, self.tone.as_ref(), radii);
+        apply_lut(img, &self.adjustments, lut);
+        if let Some(sharpen) = &self.adjustments.sharpen {
+            apply_sharpen_in_place(img, sharpen);
+        }
+    }
+
+    /// Like [`ReadyLayer::apply`] with a full mask.
+    fn apply_everywhere(&self, img: &mut RgbaImage, lut: Option<Lut>, radii: Radii) {
+        let share = (self.opacity * 256.0 + 0.5) as i32;
+        if share == 256 {
+            return self.change(img, lut, radii);
+        }
+        let mut changed = img.clone();
+        self.change(&mut changed, lut, radii);
+        let pixels = img.as_chunks_mut::<4>().0.iter_mut();
+        for (old, new) in pixels.zip(changed.as_chunks::<4>().0) {
+            for c in 0..3 {
+                old[c] = mix(old[c], new[c], share);
+            }
         }
     }
 
@@ -437,11 +491,7 @@ impl ReadyLayer {
             return;
         }
         let mut changed = img.clone();
-        let tone = self.tone.as_ref();
-        apply_colors(&mut changed, &self.adjustments, tone, None, radii);
-        if let Some(sharpen) = &self.adjustments.sharpen {
-            apply_sharpen_in_place(&mut changed, sharpen);
-        }
+        self.change(&mut changed, None, radii);
         // Shares of 256, so that a full mask takes over the new value exactly.
         let shares: [i32; 256] =
             std::array::from_fn(|value| (value as f32 / 255.0 * self.opacity * 256.0 + 0.5) as i32);
@@ -449,33 +499,44 @@ impl ReadyLayer {
         for ((old, new), mask) in pixels.zip(changed.as_chunks::<4>().0).zip(mask) {
             let share = shares[*mask as usize];
             for c in 0..3 {
-                let difference = new[c] as i32 - old[c] as i32;
-                old[c] = (old[c] as i32 + ((difference * share + 128) >> 8)) as u8;
+                old[c] = mix(old[c], new[c], share);
             }
         }
     }
+}
+
+/// `share` is out of 256.
+#[inline(always)]
+fn mix(old: u8, new: u8, share: i32) -> u8 {
+    let difference = new as i32 - old as i32;
+    (old as i32 + ((difference * share + 128) >> 8)) as u8
 }
 
 /// Steps 4 to 9, which run for every change.
 fn finish_frame(
     mut img: RgbaImage,
     adjustments: &QuickFixAdjustments,
-    lut_buffer: Option<(&[f32], u32)>,
+    luts: Luts,
     layers: &[&Layer],
     masks: &[Arc<Vec<u8>>],
+    size: (u32, u32),
+    fields: &mut Fields,
 ) -> (Vec<u8>, u32, u32, Vec<u32>) {
     let (w, h) = img.dimensions();
     let radii = Radii::new(w, h);
     let tone = ToneTables::new(adjustments);
-    apply_colors(&mut img, adjustments, tone.as_ref(), lut_buffer, radii);
+    let look = adjustments.look_step(luts);
+    let (tone, look) = (tone.as_ref(), look.as_ref());
+    apply_colors_and_look(&mut img, adjustments, tone, look, luts, radii);
 
     // 8.2 Layers
     for (layer, mask) in layers.iter().zip(masks) {
-        ReadyLayer::new(layer).apply(&mut img, mask, radii);
+        ReadyLayer::new(layer.adjustments.to_adjustments(), layer.opacity)
+            .apply(&mut img, mask, radii);
     }
 
     // 8.5 Vignette
-    if let Some(vignette) = &adjustments.vignette {
+    if let Some(vignette) = &adjustments.final_vignette() {
         apply_vignette_in_place(&mut img, vignette, 0, 0, w, h);
     }
 
@@ -485,8 +546,15 @@ fn finish_frame(
     }
 
     // 9. Grain
-    if let Some(grain) = &adjustments.grain {
-        apply_grain_in_place(&mut img, grain, 0, 0);
+    if let Some(grain) = &adjustments.final_grain() {
+        let crop = adjustments.crop.as_ref();
+        let (x, y, ..) = crop.map_or((0, 0, w, h), |crop| crop_region(size.0, size.1, crop));
+        if let Some(film) = FilmGrain::new(grain, size, (x, y)) {
+            let field = film.kept_field([0, 0, w, h], fields);
+            film.apply(&mut img, &field, 0, 0, w);
+        } else {
+            apply_grain_in_place(&mut img, grain, 0, 0);
+        }
     }
 
     let raw = img.into_raw();
@@ -522,12 +590,12 @@ fn reach(adjustments: &QuickFixAdjustments, radii: Radii) -> i32 {
     reach
 }
 
-pub fn final_render_tiled(
+pub fn final_render_tiled<'a>(
     data: &[u8],
     source_width: u32,
     source_height: u32,
     adjustments: &QuickFixAdjustments,
-    lut_buffer: Option<(&[f32], u32)>,
+    luts: impl Into<Luts<'a>>,
 ) -> Result<(Vec<u8>, u32, u32), String> {
     let images = Images::new();
     final_render_with_images(
@@ -535,21 +603,23 @@ pub fn final_render_tiled(
         source_width,
         source_height,
         adjustments,
-        lut_buffer,
+        luts,
         &images,
     )
 }
 
 /// Renders a photo in full size. `images` are those that adjustments refer to, see
-/// [`QuickFixAdjustments::image_names`].
-pub fn final_render_with_images(
+/// [`QuickFixAdjustments::image_names`]. `luts` is the table of the photo as an `Option`,
+/// or [`Luts`] with that of the look.
+pub fn final_render_with_images<'a>(
     data: &[u8],
     source_width: u32,
     source_height: u32,
     adjustments: &QuickFixAdjustments,
-    lut_buffer: Option<(&[f32], u32)>,
+    luts: impl Into<Luts<'a>>,
     images: &Images,
 ) -> Result<(Vec<u8>, u32, u32), String> {
+    let luts = luts.into();
     // Only cropping changes the size; rotation, geometry and distortion keep it.
     let (crop_x, crop_y, final_w, final_h) = match &adjustments.crop {
         Some(crop) => crop_region(source_width, source_height, crop),
@@ -573,23 +643,36 @@ pub fn final_render_with_images(
         .into_iter()
         .map(|layer| {
             let mask = Mask::new(&layer.mask, size, images, &mut drawings);
-            (ReadyLayer::new(layer), mask)
+            let layer = ReadyLayer::new(layer.adjustments.to_adjustments(), layer.opacity);
+            (layer, mask)
         })
         .collect();
 
     // Only effects that look at neighbouring pixels need a border around each tile.
     let radii = Radii::new(final_w, final_h);
+    let look = adjustments.look_step(luts);
     let mut padding: i32 = 0;
     if adjustments.denoise.is_some() {
         padding += 2;
     }
     padding += reach(adjustments, radii);
+    if let Some(look) = &look {
+        padding += reach(&look.adjustments, radii);
+    }
     for (layer, _) in &layers {
         padding += reach(&layer.adjustments, radii);
     }
     // Larger tiles if the borders would be most of the work.
     let tile_size = (padding as u32 * 2).clamp(512, 2048);
-    let noise = adjustments.grain.as_ref().and_then(grain_noise);
+    let vignette = adjustments.final_vignette();
+    let grain = adjustments.final_grain();
+    let film = grain
+        .as_ref()
+        .and_then(|grain| FilmGrain::new(grain, size, (crop_x, crop_y)));
+    let noise = grain
+        .as_ref()
+        .filter(|_| film.is_none())
+        .and_then(grain_noise);
     let tone = ToneTables::new(adjustments);
     // Without a geometric change pixels are copied instead of resampled.
     let resamples = map.resamples();
@@ -639,11 +722,12 @@ pub fn final_render_with_images(
             .iter()
             .map(|(_, mask)| mask.values(&tile_buffer, &map, pad_x, pad_y))
             .collect();
-        apply_colors(
+        apply_colors_and_look(
             &mut tile_buffer,
             adjustments,
             tone.as_ref(),
-            lut_buffer,
+            look.as_ref(),
+            luts,
             radii,
         );
         for ((layer, _), mask) in layers.iter().zip(&masks) {
@@ -651,7 +735,7 @@ pub fn final_render_with_images(
         }
 
         // Vignette needs Global coords: (pad_x, pad_y) are the global coords of the top-left of this tile.
-        if let Some(vignette) = &adjustments.vignette {
+        if let Some(vignette) = &vignette {
             // Ensure we handle negative pad_x correctly?
             // apply_vignette expects u32.
             // We shouldn't actually start with negative pad_x in the buffer if we clamped?
@@ -669,7 +753,16 @@ pub fn final_render_with_images(
             apply_sharpen_in_place(&mut tile_buffer, sharpen);
         }
 
-        if let (Some(grain), Some(noise)) = (&adjustments.grain, &noise) {
+        if let Some(film) = &film {
+            // Not for the border, which is cut off. In bands that fit into the cache.
+            const BAND: u32 = 64;
+            for from in (0..limit_h).step_by(BAND as usize) {
+                let field = film.field([x, y + from, limit_w, BAND.min(limit_h - from)]);
+                let top = padding as u32 + from;
+                film.apply(&mut tile_buffer, &field, padding as u32, top, limit_w);
+            }
+        }
+        if let (Some(grain), Some(noise)) = (&grain, &noise) {
             apply_grain_noise(&mut tile_buffer, grain, noise, pad_x as u32, pad_y as u32);
         }
 
@@ -938,7 +1031,14 @@ fn apply_crop_rotate(img: &RgbaImage, settings: &CropSettings) -> RgbaImage {
     RgbaImage::from_fn(width, height, |x, y| {
         let dx = (left + x) as f32 + 0.5 - cx;
         let dy = (top + y) as f32 + 0.5 - cy;
-        sample_bicubic(img, dx * cos + dy * sin + cx, -dx * sin + dy * cos + cy)
+        let (u, v) = (dx * cos + dy * sin + cx, -dx * sin + dy * cos + cy);
+        // Without a frame, the corners are empty, as in the export. The edge of the photo
+        // would be smeared over them otherwise.
+        let (width, height) = (img.width() as f32, img.height() as f32);
+        if !(0.0..=width).contains(&u) || !(0.0..=height).contains(&v) {
+            return Rgba([0, 0, 0, 0]);
+        }
+        sample_bicubic(img, u, v)
     })
 }
 
@@ -2826,6 +2926,7 @@ mod tests {
                 amount: 0.3,
                 size: "medium".into(),
                 seed: Some(7),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -3162,6 +3263,34 @@ mod tests {
         [("patch", patch), ("subject", subject)]
             .map(|(name, image)| (name.to_string(), Arc::new(image)))
             .into()
+    }
+
+    #[test]
+    fn a_turned_photo_without_a_frame_has_the_same_corners_in_preview_and_export() {
+        let (width, height) = (90, 60);
+        let data = gradient(width, height);
+        for json in [
+            r#"{"crop":{"rotation":4.0}}"#,
+            r#"{"crop":{"rotation":-12.5}}"#,
+            r#"{"crop":{"rotation":4.0,"aspect_ratio":1.0}}"#,
+            r#"{"crop":{"rotation":8.0,"rect":{"x":0.0,"y":0.0,"width":0.5,"height":0.5}}}"#,
+        ] {
+            let adjustments: QuickFixAdjustments = serde_json::from_str(json).unwrap();
+            let (export, w, h) =
+                final_render_tiled(&data, width, height, &adjustments, None).unwrap();
+            let (preview, pw, ph, _) =
+                process_frame_internal(&data, width, height, &adjustments, None).unwrap();
+            assert_eq!((w, h), (pw, ph), "{json}");
+            let empty = |frame: &[u8]| frame.chunks_exact(4).filter(|p| p[3] == 0).count();
+            assert!(empty(&export) > 0, "{json}");
+            // A pixel on the edge can be on either side of it by rounding.
+            let different = export
+                .chunks_exact(4)
+                .zip(preview.chunks_exact(4))
+                .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 1))
+                .count();
+            assert!(different <= 2, "{json}: {different} pixels");
+        }
     }
 
     #[test]

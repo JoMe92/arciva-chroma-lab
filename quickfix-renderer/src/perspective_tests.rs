@@ -920,3 +920,73 @@ fn nothing_is_found_without_a_building() {
     assert!(find_guides(&[0; 100], 10, 10, GuideMode::Auto).is_none());
     assert!(find_guides(&[0; 7], 300, 200, GuideMode::Auto).is_none());
 }
+
+/// Corners, look, film grain and a layer, cropped to `rect` of the turned photo.
+fn everything_together(rect: [f32; 4]) -> QuickFixAdjustments {
+    let [x, y, width, height] = rect;
+    parse(&format!(
+        r#"{{"geometry":{{{CORNERS},"vertical":0.1,"flipHorizontal":true}},
+        "crop":{{"rotation":3,"rect":{{"x":{x},"y":{y},"width":{width},"height":{height}}}}},
+        "distortion":{{"k1":0.05,"k2":0}},
+        "exposure":{{"exposure":0.2}},
+        "look":{{"name":"Evening","strength":0.7,"adjustments":{{
+            "color":{{"temperature":0.4}},"lut":{{"intensity":0.5}},
+            "splitToning":{{"shadowHue":220,"shadowSat":0.4,"highlightHue":40,"highlightSat":0.3,"balance":0}}}}}},
+        "grain":{{"amount":0.8,"profile":"neg-portrait-400","color":0.5,"seed":11}},
+        "layers":[{{"opacity":0.8,"adjustments":{{"exposure":{{"exposure":-0.8}}}},
+            "mask":[{{"type":"radial","center":[0.5,0.5],"radius":[0.25,0.2],"feather":0.5}},
+                {{"type":"brush","strokes":[{{"points":[0.4,0.4,0.6,0.55],"radius":0.03}}],"op":"subtract"}}]}}]}}"#
+    ))
+}
+
+#[test]
+fn corners_look_grain_and_layers_work_together() {
+    let (w, h) = (1200u32, 800u32);
+    let data = colorful(w, h);
+    // A table that makes everything warmer.
+    let table: Vec<f32> = (0..8)
+        .flat_map(|i| {
+            [
+                (i & 1) as f32,
+                (i >> 1 & 1) as f32 * 0.9,
+                (i >> 2) as f32 * 0.7,
+            ]
+        })
+        .collect();
+    let luts = crate::look::Luts {
+        photo: None,
+        look: Some((&table, 2)),
+    };
+    let export = |adjustments: &QuickFixAdjustments| {
+        final_render_tiled(&data, w, h, adjustments, luts).unwrap()
+    };
+    // Larger than one tile.
+    let whole = everything_together([0.1, 0.1, 0.8, 0.75]);
+    let (pixels, ew, eh) = export(&whole);
+    assert_eq!((ew, eh), (960, 600));
+    let preview = process_frame_internal(&data, w, h, &whole, luts).unwrap();
+    assert_eq!((preview.1, preview.2), (ew, eh));
+    assert!(preview.0 == pixels);
+
+    // A sample is a small crop. It is the same as its place in the export, 480 pixels
+    // from the left and 200 from the top, across the edge of two tiles.
+    let sample = everything_together([0.5, 0.35, 0.25, 0.25]);
+    let place = crate::operations::copy_region(&pixels, ew, (480, 200, 300, 200));
+    let (exported, sw, sh) = export(&sample);
+    assert_eq!((sw, sh), (300, 200));
+    assert!(exported == place);
+    let preview = process_frame_internal(&data, w, h, &sample, luts).unwrap();
+    assert!(preview.0 == place);
+
+    // Each of the four changes something, so nothing is left out.
+    for remove in ["corners", "look", "grain", "layer"] {
+        let mut less = sample.clone();
+        match remove {
+            "corners" => less.geometry.as_mut().unwrap().corners = None,
+            "look" => less.look = None,
+            "grain" => less.grain = None,
+            _ => less.layers = None,
+        }
+        assert!(export(&less).0 != exported, "{remove}");
+    }
+}

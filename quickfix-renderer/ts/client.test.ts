@@ -146,4 +146,15 @@ describe('QuickFixClient', () => {
         });
         await expect(client.layerMask({}, 3)).rejects.toThrow('There is no such layer');
     });
+
+    it('hands over and forgets the tables of looks', () => {
+        const post = vi.spyOn(MockWorker.prototype, 'postMessage');
+        client.uploadLookLut('LUT_3D_SIZE 2', 'cube', 'evening');
+        client.removeLookLut('evening');
+        expect(post.mock.calls.map(([message]) => message)).toEqual([
+            { type: 'SET_LOOK_LUT', payload: { content: 'LUT_3D_SIZE 2', extension: 'cube', id: 'evening' } },
+            { type: 'SET_LOOK_LUT', payload: { id: 'evening' } },
+        ]);
+        post.mockRestore();
+    });
 });

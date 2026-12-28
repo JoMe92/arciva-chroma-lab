@@ -63,4 +63,18 @@ pub trait Renderer {
     ) -> Result<(), RendererError> {
         Ok(()) // Default implementation for backends that don't support it yet
     }
+
+    /// Keeps the table of a look, or forgets it. The GPU backends have no looks.
+    fn set_look_lut(
+        &mut self,
+        _id: Option<&str>,
+        _lut: Option<(Vec<f32>, u32)>,
+    ) -> Result<(), RendererError> {
+        Ok(())
+    }
+
+    /// The table for the look of `settings`.
+    fn look_lut(&self, _settings: &QuickFixAdjustments) -> Option<crate::look::Lut<'_>> {
+        None
+    }
 }
