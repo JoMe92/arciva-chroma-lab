@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.9.0](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.8.0...v0.9.0) (2026-12-28)
+
+
+### Features
+
+* add looks as a step and a library of film grain ([#100](https://github.com/JoMe92/arciva-chroma-lab/issues/100)) ([e9c781e](https://github.com/JoMe92/arciva-chroma-lab/commit/e9c781ea73a537863aecd6ead370604c11aeedca))
+* straighten buildings with lines, and crops without empty corners ([#101](https://github.com/JoMe92/arciva-chroma-lab/issues/101)) ([81b2a76](https://github.com/JoMe92/arciva-chroma-lab/commit/81b2a76762ad515c8153ffff345e9a6485830fd1))
+
+
+### Bug Fixes
+
+* leave the corners of a turned photo empty in the preview ([#103](https://github.com/JoMe92/arciva-chroma-lab/issues/103)) ([ae2c6cd](https://github.com/JoMe92/arciva-chroma-lab/commit/ae2c6cdf62b395205827c168e46232843181ef2f))
+
 ## [0.8.0](https://github.com/JoMe92/arciva-chroma-lab/compare/v0.7.0...v0.8.0) (2026-12-24)
 
 
