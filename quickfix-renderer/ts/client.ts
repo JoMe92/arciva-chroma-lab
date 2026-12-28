@@ -122,6 +122,21 @@ export class QuickFixClient {
     }
 
     /**
+     * Keeps the color table of a look in the worker, beside the one of `uploadLut`.
+     * It has to arrive before the first render that uses it.
+     * @param id - What `lut.externalId` in the adjustments of the look refers to. Without
+     * one, looks use the last table.
+     */
+    uploadLookLut(content: string, extension: string, id?: string): void {
+        this.worker.postMessage({ type: 'SET_LOOK_LUT', payload: { content, extension, id } } as WorkerMessage);
+    }
+
+    /** Forgets the table of a look, or all of them. */
+    removeLookLut(id?: string): void {
+        this.worker.postMessage({ type: 'SET_LOOK_LUT', payload: { id } } as WorkerMessage);
+    }
+
+    /**
      * Sends a render request to the worker.
      * @param imageData - The input image data (optional if setImage was called).
      * @param width - Image width.

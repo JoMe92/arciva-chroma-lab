@@ -17,6 +17,8 @@ export type WorkerMessage =
     | { type: 'CANCEL'; payload: { requestId: number } }
     | { type: 'DISPOSE' }
     | { type: 'UPLOAD_LUT'; payload: { content: string; extension: string } }
+    /** The table of a look. Without `content`, the one with this id or all are forgotten. */
+    | { type: 'SET_LOOK_LUT'; payload: { content?: string; extension?: string; id?: string } }
     | { type: 'SET_NAMED_IMAGE'; payload: { name: string; data: ArrayBuffer; width: number; height: number } }
     | { type: 'REMOVE_NAMED_IMAGE'; payload: { name: string } }
     // These use the source image and are answered with RESULT.
